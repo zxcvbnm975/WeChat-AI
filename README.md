@@ -23,6 +23,7 @@ Connects directly to Tencent **iLink**, stores data in **remote Redis**, and aut
 | 用户中心：扫码添加/删除微信机器人、批准私聊用户、分配人设 | User center: scan-QR add/remove WeChat bots, approve chat peers, assign personas |
 | 用户对话：绑定 LINUX DO 后微信内 `@用户名` 请求对话，对方 `/同意` 后双向中继 | P2P chat: after binding, `@username` in WeChat to request a chat, peer replies `/agree` to relay messages both ways |
 | 管理后台：数据面板、Token 用量、用户与机器人、部署节点、表情包审核 | Admin dashboard: stats, token usage, users & bots, deploy nodes, sticker moderation |
+| 超管运行时修改平台 LLM 与应用公开基址（Redis 覆盖） | Super-admin runtime platform LLM and public URL settings (Redis overrides) |
 | 表情包广场：投稿 / 我的库 / 公开需审核；恶意图过滤 | Sticker square: submit / my library / public needs review; malicious-image filtering |
 | 回复文字与图片表情（主人表情库 → 模型引用 slug → iLink CDN 发图） | Text + image sticker replies (owner sticker library → model references slug → sent via iLink CDN) |
 | 输入状态指示（getconfig + sendtyping，回复送达即消失） | Typing indicator (getconfig + sendtyping, disappears when reply is delivered) |
@@ -97,6 +98,7 @@ Each server runs the **same image**, shares one Upstash Redis; users only visit 
 | [docs/ai-gateway.md](docs/ai-gateway.md) | AI 网关（主站 ↔ HF）AI gateway |
 | [docs/chatflow.md](docs/chatflow.md) | Chatflow 编排 |
 | [docs/admin-api.md](docs/admin-api.md) | 管理 API |
+| [docs/runtime-settings.md](docs/runtime-settings.md) | 超管运行时配置 Runtime settings |
 | [docs/runbook.md](docs/runbook.md) | 运维手册 Ops runbook |
 | [docs/e2e-checklist.md](docs/e2e-checklist.md) | 真机验收清单 E2E checklist |
 

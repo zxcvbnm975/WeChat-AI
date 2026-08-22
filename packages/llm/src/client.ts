@@ -47,6 +47,11 @@ export interface LlmConfig {
   fetchImpl?: typeof fetch;
 }
 
+interface PlatformSnapshot {
+  client: OpenAI;
+  model: string;
+}
+
 /** Default completion timeout. Deliberately looser than TOOLS_TIMEOUT_MS (search). */
 export const DEFAULT_LLM_TIMEOUT_MS = Number(
   process.env.LLM_TIMEOUT_MS ?? "120000",
@@ -241,17 +246,17 @@ function toApiMessage(m: ChatMessage): ChatCompletionMessageParam {
 }
 
 export class LlmClient {
-  private client: OpenAI;
-  private model: string;
+  /** Atomically replaced so one multi-round call never mixes two providers. */
+  private platform: PlatformSnapshot;
   private temperature: number;
   private maxTokens: number;
   private toolsBaseUrl: string | null;
   private toolsApiKey: string;
   private defaultUpstream: LlmUpstream | null;
   private timeoutMs: number;
+  private fetchImpl: typeof fetch | undefined;
 
   constructor(cfg: LlmConfig) {
-    this.model = cfg.model;
     this.temperature = cfg.temperature ?? 0.8;
     this.maxTokens = cfg.maxTokens ?? 1024;
     this.toolsBaseUrl = cfg.toolsBaseUrl
@@ -260,10 +265,22 @@ export class LlmClient {
     this.toolsApiKey = (cfg.toolsApiKey ?? "").trim();
     this.defaultUpstream = cfg.defaultUpstream ?? null;
     this.timeoutMs = Math.max(1000, cfg.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS);
+    this.fetchImpl = cfg.fetchImpl;
+    this.platform = this.buildPlatformSnapshot({
+      baseURL: cfg.baseURL,
+      apiKey: cfg.apiKey,
+      model: cfg.model,
+    });
+  }
 
+  private buildPlatformSnapshot(cfg: {
+    baseURL: string;
+    apiKey: string;
+    model: string;
+  }): PlatformSnapshot {
     // Platform mode: SDK baseURL = real provider (admin LLM).
     // User custom path ignores this client and uses createViaToolsGateway + upstream.
-    this.client = new OpenAI({
+    const client = new OpenAI({
       apiKey: cfg.apiKey,
       baseURL: normalizeBaseUrl(cfg.baseURL),
       // Bounded per attempt; one retry only. A hung upstream must not pin a
@@ -275,10 +292,30 @@ export class LlmClient {
       },
       // The SDK types this against its bundled node-fetch; a native fetch
       // satisfies everything it actually uses (ok / headers / json / body).
-      ...(cfg.fetchImpl
-        ? { fetch: cfg.fetchImpl as unknown as ClientOptions["fetch"] }
+      ...(this.fetchImpl
+        ? { fetch: this.fetchImpl as unknown as ClientOptions["fetch"] }
         : {}),
     });
+    return { client, model: cfg.model.trim() };
+  }
+
+  /**
+   * Hot-swap the admin platform provider for subsequent calls.
+   * Calls already in progress keep the snapshot captured at their start.
+   */
+  applyPlatformConfig(cfg: {
+    baseURL: string;
+    apiKey: string;
+    model: string;
+  }): void {
+    if (this.defaultUpstream) {
+      throw new Error("cannot apply platform config to a user-upstream client");
+    }
+    if (!normalizeBaseUrl(cfg.baseURL) || !cfg.model.trim()) {
+      throw new Error("platform LLM baseURL and model are required");
+    }
+    const next = this.buildPlatformSnapshot(cfg);
+    this.platform = next;
   }
 
   /** Platform client (admin LLM), optional tools for search. */
@@ -350,6 +387,7 @@ export class LlmClient {
     messages: ChatMessage[],
     opts: ChatCallOptions = {},
   ): Promise<ChatResult> {
+    const platform = this.platform;
     const toolNames = opts.tools?.length ? opts.tools : [];
     const timeZone = opts.timeZone?.trim() || "Asia/Shanghai";
     const maxRounds = Math.max(0, opts.maxToolRounds ?? 2);
@@ -370,13 +408,14 @@ export class LlmClient {
 
     let promptTokens = 0;
     let completionTokens = 0;
-    let model = modelOverride ?? this.model;
+    let model = modelOverride ?? platform.model;
 
     for (let round = 0; round <= maxRounds; round++) {
       const res = await this.createCompletion(
         apiMessages,
         toolsOpt,
         upstream,
+        platform,
         modelOverride,
         maxTokensOverride,
       );
@@ -384,7 +423,7 @@ export class LlmClient {
       const usage = res.usage;
       promptTokens += usage?.prompt_tokens ?? 0;
       completionTokens += usage?.completion_tokens ?? 0;
-      model = res.model || modelOverride || this.model;
+      model = res.model || modelOverride || platform.model;
 
       const choice = res.choices[0]?.message;
       if (!choice) {
@@ -435,6 +474,7 @@ export class LlmClient {
     apiMessages: ChatCompletionMessageParam[],
     tools: ChatCompletionTool[] | undefined,
     upstream: LlmUpstream | null | undefined,
+    platform: PlatformSnapshot,
     modelOverride?: string | null,
     maxTokensOverride?: number | null,
   ) {
@@ -444,12 +484,13 @@ export class LlmClient {
         apiMessages,
         tools,
         upstream,
+        platform.model,
         maxTokensOverride,
       );
     }
     // Platform path: direct OpenAI SDK (admin-configured LLM).
-    return this.client.chat.completions.create({
-      model: modelOverride ?? this.model,
+    return platform.client.chat.completions.create({
+      model: modelOverride ?? platform.model,
       messages: apiMessages,
       temperature: this.temperature,
       max_tokens: maxTokensOverride ?? this.maxTokens,
@@ -465,6 +506,7 @@ export class LlmClient {
     apiMessages: ChatCompletionMessageParam[],
     tools: ChatCompletionTool[] | undefined,
     upstream: LlmUpstream,
+    fallbackModel: string,
     maxTokensOverride?: number | null,
   ) {
     const toolsRoot = this.toolsBaseUrl;
@@ -475,14 +517,14 @@ export class LlmClient {
     }
     const url = `${toolsRoot}/v1/chat/completions`;
     const body: Record<string, unknown> = {
-      model: upstream.model || this.model,
+      model: upstream.model || fallbackModel,
       messages: apiMessages,
       temperature: this.temperature,
       max_tokens: maxTokensOverride ?? this.maxTokens,
       upstream: {
         base_url: upstream.baseUrl,
         api_key: upstream.apiKey,
-        model: upstream.model || this.model,
+        model: upstream.model || fallbackModel,
       },
     };
     if (tools?.length) {
@@ -559,7 +601,7 @@ export class LlmClient {
         prompt_tokens: data.usage?.prompt_tokens ?? 0,
         completion_tokens: data.usage?.completion_tokens ?? 0,
       },
-      model: data.model || upstream.model || this.model,
+      model: data.model || upstream.model || fallbackModel,
     };
   }
 

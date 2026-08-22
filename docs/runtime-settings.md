@@ -19,7 +19,8 @@ wa:settings:runtime（Redis JSON）  ←  管理面板写入
 ## 传播
 
 每个节点每 **5 秒** 读一次 `wa:settings:runtime`，有变化才写入本进程配置并推给各服务。
-所以：改动在**本节点立即生效**，其他节点**最多 5 秒**。没有用 pub/sub —— 一次 GET
+所以：可热应用的改动在**本节点立即生效**，其他节点**最多 5 秒**；标为“需重启”的项
+写入后要重启才完整生效。没有用 pub/sub —— 一次 GET
 相对请求路径上的 Redis 流量可以忽略，也省掉一条订阅连接。
 
 ## 范围
@@ -29,14 +30,27 @@ wa:settings:runtime（Redis JSON）  ←  管理面板写入
 | 变量 | 原因 |
 |------|------|
 | `REDIS_URL` | 鸡生蛋：覆盖本身存在 Redis 里 |
-| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 平台模型凭证 |
-| `LLM_PROVIDER_SECRET` | 改了之后所有用户已加密的自定义模型 key 全部解不开 |
+| `LLM_PROVIDER_SECRET` | 改了之后用户自定义模型 key 和后台保存的平台 key 全部解不开 |
 | `WECHAT_AI_TOKEN` / `LINUXDO_ADMIN_IDS` | 权限根，改错会把自己锁在外面 |
 | `SESSION_COOKIE_NAME` / `COOKIE_SECURE` | 改了当场踢掉所有会话 |
-| `PUBLIC_BASE_URL` / `CORS_ORIGINS` | 站点自身 URL 与跨域白名单 |
+| `CORS_ORIGINS` | 环境级额外跨域白名单 |
 | `WECHAT_AI_HOST` / `WECHAT_AI_PORT` | 监听端口在 `listen()` 时固定 |
 
-其余全部在面板里，包括 `TOOLS_BASE_URL` / `TOOLS_API_KEY`（密钥在 UI 里只显示掩码）。
+其余全部在面板里，包括平台 `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`、
+`PUBLIC_BASE_URL`，以及 `TOOLS_BASE_URL` / `TOOLS_API_KEY`。
+
+### 平台模型与主域名
+
+- 平台模型地址、API Key 和模型名保存后会热更新；其他节点最长 5 秒同步。
+- 平台 API Key 的 GET 响应只返回掩码，并使用 env-only 的
+  `LLM_PROVIDER_SECRET` 进行 AES-GCM 加密后再写入 Redis。没有配置该根密钥时，
+  后台会拒绝保存新的平台 API Key。
+- `PUBLIC_BASE_URL` 在后台显示为“应用公开基址（主域名）”。它会持久化到 Redis，
+  但静态页面 canonical/OG 和启动快照需要重启进程后才完全生效。
+- 该设置不会修改 DNS、Cloudflare、Caddy 或 TLS 证书。切换前必须先让新域名能到达
+  当前服务；LINUX DO OAuth 用户还要同步修改 `LINUXDO_REDIRECT_URI` 和服务商控制台回调。
+- 新公开地址的 Origin 会加入进程内 CORS 白名单；旧 env Origin 作为迁移别名保留，
+  直到运维人员同步更新 `.env` 后重启。
 
 `apps/api/src/runtime-config.test.ts` 有一条守卫用例：**任何新增的 AppConfig 字段**要么进
 `SETTING_SPECS`，要么进那份 env-only 名单，否则测试直接失败。
@@ -55,6 +69,7 @@ wa:settings:runtime（Redis JSON）  ←  管理面板写入
 | `REPLY_CONCURRENCY` | 消费者池在 `start()` 一次性拉起，没有单消费者取消机制，缩容做不到 |
 | `LOG_LEVEL` | Fastify 创建实例时固化 logger |
 | `STICKER_MAX_BYTES` | 路由注册时固化 `bodyLimit` |
+| `PUBLIC_BASE_URL` | 静态页 canonical/OG 与部分启动快照在路由注册/服务构造时固化 |
 
 ## 热生效是怎么做到的
 
@@ -62,13 +77,15 @@ wa:settings:runtime（Redis JSON）  ←  管理面板写入
 
 - **路由**：87 处 `ctx.cfg.*` 是每请求读的，原地改 `cfg` 就够了，零改动。
 - **在构造时快照选项的服务**：由 `runtime-config-apply.ts` 显式推送 ——
-  `ChatService` / `TryChatService` / `BotWorkerManager` / `ActivityBus` 各有一个
-  `applyRuntimeOptions`（或 `applyRuntimeConfig`）。
+  `LlmClient` / `ChatService` / `TryChatService` / `BotWorkerManager` / `ActivityBus` 各有一个
+  `applyPlatformConfig`、`applyRuntimeOptions`（或 `applyRuntimeConfig`）。
 
 几个需要特殊处理、否则会静默失效的地方：
 
 - `ChatService.webSearch` 原本在构造函数里判断一次，`WEB_SEARCH_ENABLED=false` 启动就永远
   是 `null`。现在按 tools 配置的指纹惰性重建。
+- `LlmClient` 以不可变快照热切换平台 Base URL / API Key / 模型；一次多轮工具调用
+  始终使用开始时的同一快照，新配置从下一次调用起生效。
 - `BotWorkerManager` 的 10 个 `readonly` 标量改成可写，且 setter 里复刻了构造函数的
   clamp —— 面板不能写进一个构造函数本来会拒绝的值（比如 `leaseRenewSec=0`）。
 - `leaseRenewSec` 还决定 `setInterval` 周期，改动时重新装载定时器。

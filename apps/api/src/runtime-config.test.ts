@@ -5,6 +5,7 @@ import { loadConfig, type AppConfig } from "./config.js";
 import {
   RuntimeConfigManager,
   RuntimeSettingsUnavailableError,
+  RuntimeSettingsValidationError,
   SECRET_CLEAR,
   SECRET_MASK,
 } from "./runtime-config.js";
@@ -77,13 +78,9 @@ describe("runtime settings spec", () => {
   it("excludes bootstrap-critical config", () => {
     const forbidden = [
       "redisUrl",
-      "llmBaseUrl",
-      "llmApiKey",
-      "llmModel",
       "llmProviderSecret",
       "sessionCookieName",
       "cookieSecure",
-      "publicBaseUrl",
       "corsOrigins",
       "host",
       "port",
@@ -113,10 +110,6 @@ describe("runtime settings spec", () => {
       "host",
       "port",
       "repoRoot",
-      // platform LLM credentials
-      "llmBaseUrl",
-      "llmApiKey",
-      "llmModel",
       // vision endpoint credentials — same trust level as the platform LLM
       "visionBaseUrl",
       "visionApiKey",
@@ -131,7 +124,6 @@ describe("runtime settings spec", () => {
       // cookie / URL surface
       "sessionCookieName",
       "cookieSecure",
-      "publicBaseUrl",
       "corsOrigins",
       // derived, not directly settable
       "appVersion",
@@ -188,6 +180,26 @@ describe("runtime settings spec", () => {
     const csv = SETTING_SPEC_BY_KEY.get("chatflowHttpAllowlist")!;
     assert.equal(coerceSetting(csv, " a.com , ,b.com "), "a.com,b.com");
   });
+
+  it("normalizes safe platform URLs and rejects unusable ones", () => {
+    const llm = SETTING_SPEC_BY_KEY.get("llmBaseUrl")!;
+    const publicBase = SETTING_SPEC_BY_KEY.get("publicBaseUrl")!;
+    const model = SETTING_SPEC_BY_KEY.get("llmModel")!;
+
+    assert.equal(
+      coerceSetting(llm, " https://api.deepseek.com/v1/ "),
+      "https://api.deepseek.com/v1",
+    );
+    assert.equal(coerceSetting(llm, "file:///tmp/provider"), null);
+    assert.equal(coerceSetting(llm, "https://user:pass@example.com/v1"), null);
+    assert.equal(
+      coerceSetting(publicBase, "https://ai.example.com/"),
+      "https://ai.example.com",
+    );
+    assert.equal(coerceSetting(publicBase, "https://ai.example.com/subpath"), null);
+    assert.equal(coerceSetting(model, "   "), null);
+  });
+
 });
 
 describe("RuntimeConfigManager", () => {
@@ -214,6 +226,35 @@ describe("RuntimeConfigManager", () => {
     assert.equal(v.overriddenCount, 0);
     assert.equal(cfg.chatflowMaxSteps, 32);
     assert.equal(applied.length, 0);
+  });
+
+  it("normalizes platform env defaults before comparing Redis overrides", async () => {
+    const normalizedCfg = baseConfig({
+      LLM_BASE_URL: "https://api.deepseek.com/",
+      LLM_MODEL: "  deepseek-chat  ",
+      PUBLIC_BASE_URL: "https://ai.example.com/",
+    });
+    const normalizedMgr = new RuntimeConfigManager(
+      db,
+      normalizedCfg,
+      () => {},
+      () => {},
+    );
+    await normalizedMgr.init();
+
+    assert.equal(normalizedCfg.llmBaseUrl, "https://api.deepseek.com");
+    assert.equal(normalizedCfg.llmModel, "deepseek-chat");
+    assert.equal(normalizedCfg.publicBaseUrl, "https://ai.example.com");
+    const result = await normalizedMgr.patch({
+      patch: {
+        llmBaseUrl: "https://api.deepseek.com/",
+        llmModel: "deepseek-chat",
+        publicBaseUrl: "https://ai.example.com/",
+      },
+      actor: "t",
+    });
+    assert.deepEqual(result.changed, []);
+    assert.equal(result.view.overriddenCount, 0);
   });
 
   it("mutates the live cfg object in place and reports the diff", async () => {
@@ -282,6 +323,147 @@ describe("RuntimeConfigManager", () => {
     // Explicit clear.
     await mgr.patch({ patch: { toolsApiKey: SECRET_CLEAR }, actor: "t" });
     assert.equal(cfg.toolsApiKey, "");
+  });
+
+  it("encrypts the platform API key in Redis and decrypts it on peer nodes", async () => {
+    const secureCfg = baseConfig({
+      LLM_API_KEY: "env-key",
+      LLM_PROVIDER_SECRET: "runtime-secret-at-least-16-chars",
+    });
+    const secureMgr = new RuntimeConfigManager(db, secureCfg, () => {}, () => {});
+    await secureMgr.init();
+
+    const saved = await secureMgr.patch({
+      patch: { llmApiKey: "sk-platform-real" },
+      actor: "super-admin",
+    });
+    assert.equal(secureCfg.llmApiKey, "sk-platform-real");
+    assert.deepEqual(saved.restartRequired, []);
+
+    const doc = db.store.get("wa:settings:runtime") as {
+      values: { llmApiKey?: string };
+    };
+    assert.match(doc.values.llmApiKey ?? "", /^enc:v1\./);
+    assert.ok(!JSON.stringify(doc).includes("sk-platform-real"));
+
+    const item = secureMgr.view().items.find((i) => i.key === "llmApiKey")!;
+    assert.equal(item.value, SECRET_MASK);
+    assert.equal(item.envDefault, SECRET_MASK);
+
+    const peerCfg = baseConfig({
+      LLM_API_KEY: "other-env-key",
+      LLM_PROVIDER_SECRET: "runtime-secret-at-least-16-chars",
+    });
+    const peer = new RuntimeConfigManager(db, peerCfg, () => {}, () => {});
+    await peer.init();
+    assert.equal(peerCfg.llmApiKey, "sk-platform-real");
+
+    await secureMgr.patch({ patch: { llmApiKey: "" }, actor: "t" });
+    assert.equal(secureCfg.llmApiKey, "sk-platform-real");
+    await secureMgr.patch({ patch: { llmApiKey: SECRET_CLEAR }, actor: "t" });
+    assert.equal(secureCfg.llmApiKey, "");
+  });
+
+  it("refuses to persist a platform key without an encryption root", async () => {
+    await assert.rejects(
+      mgr.patch({ patch: { llmApiKey: "sk-no-root" }, actor: "t" }),
+      RuntimeSettingsValidationError,
+    );
+    assert.equal(db.store.has("wa:settings:runtime"), false);
+  });
+
+  it("falls back to the env key when a stored platform key cannot be decrypted", async () => {
+    const writerCfg = baseConfig({
+      LLM_PROVIDER_SECRET: "writer-secret",
+      LLM_API_KEY: "writer-env-key",
+    });
+    const writer = new RuntimeConfigManager(db, writerCfg, () => {}, () => {});
+    await writer.init();
+    await writer.patch({ patch: { llmApiKey: "stored-key" }, actor: "t" });
+
+    const doc = db.store.get("wa:settings:runtime") as {
+      values: { llmApiKey: string };
+    };
+    const ciphertext = doc.values.llmApiKey;
+    const logs: string[] = [];
+    const readerCfg = baseConfig({
+      LLM_PROVIDER_SECRET: "different-secret",
+      LLM_API_KEY: "reader-env-key",
+    });
+    const reader = new RuntimeConfigManager(
+      db,
+      readerCfg,
+      () => {},
+      (line) => logs.push(line),
+    );
+
+    await reader.init();
+    assert.equal(readerCfg.llmApiKey, "reader-env-key");
+    assert.match(logs.join("\n"), /could not be decrypted/);
+    assert.equal(logs.join("\n").includes(ciphertext), false);
+    assert.match(reader.currentWarnings().join("\n"), /所有节点使用相同/);
+  });
+
+  it("migrates an old plaintext platform key when the admin saves it unchanged", async () => {
+    db.store.set("wa:settings:runtime", {
+      values: { llmApiKey: "legacy-plaintext-key" },
+      updatedAt: new Date(0).toISOString(),
+      updatedBy: "legacy",
+    });
+    const secureCfg = baseConfig({ LLM_PROVIDER_SECRET: "secure-root" });
+    const secureMgr = new RuntimeConfigManager(
+      db,
+      secureCfg,
+      () => {},
+      () => {},
+    );
+    await secureMgr.init();
+    assert.equal(secureCfg.llmApiKey, "legacy-plaintext-key");
+
+    const result = await secureMgr.patch({
+      patch: { llmApiKey: "legacy-plaintext-key" },
+      actor: "t",
+    });
+    const doc = db.store.get("wa:settings:runtime") as {
+      values: { llmApiKey: string };
+    };
+    assert.deepEqual(result.changed, ["llmApiKey"]);
+    assert.match(doc.values.llmApiKey, /^enc:v1\./);
+    assert.equal(doc.values.llmApiKey.includes("legacy-plaintext-key"), false);
+  });
+
+  it("adds the new public origin and marks only the domain as restart-required", async () => {
+    const envOrigin = new URL(cfg.publicBaseUrl).origin;
+    const result = await mgr.patch({
+      patch: {
+        llmBaseUrl: "https://api.deepseek.com/",
+        llmModel: "deepseek-chat",
+        publicBaseUrl: "https://ai.example.com/",
+      },
+      actor: "t",
+    });
+    assert.equal(cfg.llmBaseUrl, "https://api.deepseek.com");
+    assert.equal(cfg.llmModel, "deepseek-chat");
+    assert.equal(cfg.publicBaseUrl, "https://ai.example.com");
+    assert.equal(cfg.corsOrigins.has("https://ai.example.com"), true);
+    assert.equal(cfg.corsOrigins.has(envOrigin), true);
+    assert.deepEqual(result.restartRequired, ["publicBaseUrl"]);
+
+    await mgr.patch({
+      patch: { publicBaseUrl: "https://next.example.com" },
+      actor: "t",
+    });
+    assert.equal(cfg.corsOrigins.has("https://ai.example.com"), false);
+    assert.equal(cfg.corsOrigins.has("https://next.example.com"), true);
+    assert.equal(cfg.corsOrigins.has(envOrigin), true);
+  });
+
+  it("rejects malformed platform URLs instead of silently storing them", async () => {
+    await assert.rejects(
+      mgr.patch({ patch: { publicBaseUrl: "javascript:alert(1)" }, actor: "t" }),
+      RuntimeSettingsValidationError,
+    );
+    assert.equal(mgr.view().overriddenCount, 0);
   });
 
   it("ignores unknown keys", async () => {
@@ -391,8 +573,10 @@ describe("RuntimeConfigManager", () => {
   it("rejects a log level outside the allowed set", async () => {
     // A bad level would only bite on the NEXT boot (restart:true), where pino
     // throws at Fastify construction and crash-loops every node.
-    const r = await mgr.patch({ patch: { logLevel: "verbose" }, actor: "t" });
-    assert.deepEqual(r.changed, []);
+    await assert.rejects(
+      mgr.patch({ patch: { logLevel: "verbose" }, actor: "t" }),
+      RuntimeSettingsValidationError,
+    );
     assert.equal(cfg.logLevel, "info");
     await mgr.patch({ patch: { logLevel: "debug" }, actor: "t" });
     assert.equal(cfg.logLevel, "debug");

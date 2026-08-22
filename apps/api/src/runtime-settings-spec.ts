@@ -4,14 +4,19 @@ import { LOG_LEVELS, VISION_MODES, type AppConfig } from "./config.js";
  * Declarative registry of every runtime-editable config field.
  *
  * Scope rule (see docs/runtime-settings.md): bootstrap-critical config stays
- * env-only — REDIS_URL, LLM_* (platform model creds), LLM_PROVIDER_SECRET,
- * SESSION_COOKIE_NAME / COOKIE_SECURE, PUBLIC_BASE_URL / CORS_ORIGINS,
+ * env-only — REDIS_URL, LLM_PROVIDER_SECRET, SESSION_COOKIE_NAME /
+ * COOKIE_SECURE, CORS_ORIGINS,
  * WECHAT_AI_HOST / PORT / TOKEN, LINUXDO_ADMIN_IDS, APP_VERSION.
  * Everything else is editable from the admin panel; env supplies the default.
  */
 
 /** AppConfig fields the admin panel may override. */
 export type RuntimeSettingKey =
+  // platform LLM / public site
+  | "llmBaseUrl"
+  | "llmApiKey"
+  | "llmModel"
+  | "publicBaseUrl"
   // chat
   | "splitReply"
   | "multiBubbleJson"
@@ -129,6 +134,7 @@ export type SettingType =
   | "secret";
 
 export type SettingGroupId =
+  | "platform"
   | "chat"
   | "memory"
   | "sticker"
@@ -151,6 +157,11 @@ export interface SettingGroup {
 }
 
 export const SETTING_GROUPS: SettingGroup[] = [
+  {
+    id: "platform",
+    label: "平台模型与站点",
+    desc: "平台级 OpenAI 兼容模型，以及应用对外公开地址",
+  },
   { id: "chat", label: "对话与回复", desc: "分条、节奏、历史长度与限流" },
   { id: "memory", label: "长期记忆", desc: "抽取频率与注入条数" },
   { id: "sticker", label: "表情包", desc: "是否允许发送与单条上限" },
@@ -204,6 +215,41 @@ export interface SettingSpec {
  * Ordered registry. Order drives the admin panel layout within each group.
  */
 export const SETTING_SPECS: SettingSpec[] = [
+  // ── 平台模型与站点 ──
+  {
+    key: "llmBaseUrl",
+    env: "LLM_BASE_URL",
+    group: "platform",
+    label: "平台大模型 API 地址",
+    type: "string",
+    hint: "OpenAI 兼容地址，例如 https://api.deepseek.com；保存后约 5 秒内热更新",
+  },
+  {
+    key: "llmApiKey",
+    env: "LLM_API_KEY",
+    group: "platform",
+    label: "平台大模型 API Key",
+    type: "secret",
+    hint: "只显示是否已设置；留空不修改，输入 - 清空。Redis 中使用 LLM_PROVIDER_SECRET 加密",
+  },
+  {
+    key: "llmModel",
+    env: "LLM_MODEL",
+    group: "platform",
+    label: "平台大模型名称",
+    type: "string",
+    hint: "例如 deepseek-chat；保存后约 5 秒内热更新",
+  },
+  {
+    key: "publicBaseUrl",
+    env: "PUBLIC_BASE_URL",
+    group: "platform",
+    label: "应用公开基址（主域名）",
+    type: "string",
+    restart: true,
+    hint:
+      "填写完整 http(s) Origin（如 https://ai.example.com），不可带路径、查询或片段。只修改应用内部公开地址，不会修改 DNS、Cloudflare、Caddy 或证书；LINUX DO OAuth 回调也要同步修改",
+  },
   // ── 对话与回复 ──
   {
     key: "splitReply",
@@ -1045,6 +1091,23 @@ export function isRuntimeSettingKey(k: string): k is RuntimeSettingKey {
 /** Stored/serialized form of a setting value (JSON-safe). */
 export type SettingValue = string | number | boolean;
 
+function normalizeHttpUrlSetting(
+  key: "llmBaseUrl" | "publicBaseUrl",
+  value: string,
+): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password || url.search || url.hash) return null;
+    if (key === "publicBaseUrl" && url.pathname !== "/") return null;
+    const path = url.pathname === "/" ? "" : url.pathname.replace(/\/+$/, "");
+    return `${url.origin}${path}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Coerce + clamp one raw input into the spec's type.
  * Returns null when the value is unusable (caller keeps the previous value).
@@ -1097,6 +1160,10 @@ export function coerceSetting(
       // Reject rather than clamp: silently substituting a value for a closed
       // set would hide the typo instead of surfacing it.
       if (spec.options && !spec.options.includes(s)) return null;
+      if (spec.key === "llmBaseUrl" || spec.key === "publicBaseUrl") {
+        return normalizeHttpUrlSetting(spec.key, s);
+      }
+      if (spec.key === "llmModel" && !s) return null;
       return s;
     }
   }

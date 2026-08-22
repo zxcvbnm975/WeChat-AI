@@ -206,7 +206,10 @@ import {
 } from "./cache-headers.js";
 import { qrSvg } from "./qrcode.js";
 import { RateLimiter } from "./rate-limit.js";
-import { RuntimeSettingsUnavailableError } from "./runtime-config.js";
+import {
+  RuntimeSettingsUnavailableError,
+  RuntimeSettingsValidationError,
+} from "./runtime-config.js";
 
 
 export interface RouteContext {
@@ -3706,6 +3709,9 @@ export async function registerRoutes(
         actor: admin.username || admin.id,
       });
     } catch (err) {
+      if (err instanceof RuntimeSettingsValidationError) {
+        return reply.code(400).send({ error: err.message });
+      }
       // Never write a merge derived from a failed read — that would wipe every
       // other override fleet-wide. Ask the admin to retry instead.
       if (err instanceof RuntimeSettingsUnavailableError) {

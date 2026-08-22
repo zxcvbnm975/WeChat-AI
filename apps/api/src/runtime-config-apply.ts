@@ -1,15 +1,24 @@
 import type { ChatService, TryChatService } from "@wechat-ai/core";
+import type { LlmClient } from "@wechat-ai/llm";
 import type { ActivityBus } from "./activity-stream.js";
 import type { AppConfig } from "./config.js";
 import type { RuntimeSettingKey } from "./runtime-settings-spec.js";
 import type { BotWorkerManager } from "./worker.js";
 
 export interface RuntimeConfigTargets {
+  platformLlm: LlmClient;
+  visionLlm: LlmClient | null;
   chat: ChatService;
   tryChat: TryChatService;
   worker: BotWorkerManager;
   activityBus: ActivityBus;
 }
+
+const PLATFORM_LLM_KEYS: RuntimeSettingKey[] = [
+  "llmBaseUrl",
+  "llmApiKey",
+  "llmModel",
+];
 
 /**
  * Keys whose change requires re-pushing a subsystem's options.
@@ -138,6 +147,22 @@ export function applyRuntimeConfigToServices(
   cfg: AppConfig,
   targets: RuntimeConfigTargets,
 ): void {
+  if (touched(changed, PLATFORM_LLM_KEYS)) {
+    targets.platformLlm.applyPlatformConfig({
+      baseURL: cfg.llmBaseUrl,
+      apiKey: cfg.llmApiKey || "missing",
+      model: cfg.llmModel,
+    });
+    // The vision client may independently override these provider fields.
+    // Rebuild it so blank VISION_BASE_URL / VISION_API_KEY follow the platform;
+    // ChatService still requires an explicit VISION_MODEL before using images.
+    targets.visionLlm?.applyPlatformConfig({
+      baseURL: cfg.visionBaseUrl || cfg.llmBaseUrl,
+      apiKey: cfg.visionApiKey || cfg.llmApiKey || "missing",
+      model: cfg.visionModel || cfg.llmModel,
+    });
+  }
+
   if (touched(changed, CHAT_KEYS)) {
     targets.chat.applyRuntimeOptions({
       shortHistoryLimit: cfg.shortHistoryLimit,

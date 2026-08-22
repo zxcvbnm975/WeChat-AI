@@ -30,7 +30,7 @@ LLM_MODEL=gpt-4o-mini
 TOOLS_BASE_URL=http://127.0.0.1:7860   # 或 https://xxx.hf.space
 TOOLS_API_KEY=shared-secret
 WEB_SEARCH_ENABLED=true
-LLM_PROVIDER_SECRET=...                # 加密用户保存的 API Key
+LLM_PROVIDER_SECRET=...                # 加密用户自定义 Key 与后台保存的平台 Key
 ```
 
 ## 打包 tools 镜像

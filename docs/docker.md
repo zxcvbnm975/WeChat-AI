@@ -21,6 +21,7 @@ cd /path/to/WeChat-AI
 #   PUBLIC_BASE_URL=https://你的域名
 #   LINUXDO_REDIRECT_URI=https://你的域名/api/v1/auth/callback
 #   REDIS_URL / LLM_* / LINUXDO_CLIENT_*
+# 后台修改平台 API Key 前还需设置 LLM_PROVIDER_SECRET（至少 8 位，建议随机 32+ 字符）
 # 用户自定义 API + 搜索：TOOLS_BASE_URL / TOOLS_API_KEY
 #   docker compose --profile tools up -d --build
 #   TOOLS_BASE_URL=http://wechat-ai-tools:7860
@@ -187,6 +188,7 @@ server {
 PUBLIC_BASE_URL=https://你的主域名
 LINUXDO_REDIRECT_URI=https://你的主域名/api/v1/auth/callback
 REDIS_URL=rediss://...
+LLM_PROVIDER_SECRET=所有节点相同的随机长字符串
 COOKIE_SECURE=true
 WORKER_ENABLED=true
 ```

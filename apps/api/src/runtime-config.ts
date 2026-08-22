@@ -1,4 +1,4 @@
-import { K, type Db } from "@wechat-ai/db";
+import { decryptSecret, encryptSecret, K, type Db } from "@wechat-ai/db";
 import type { AppConfig } from "./config.js";
 import {
   coerceSetting,
@@ -35,10 +35,25 @@ export class RuntimeSettingsUnavailableError extends Error {
   }
 }
 
+/** A known setting was supplied with an unsafe or unusable value. */
+export class RuntimeSettingsValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RuntimeSettingsValidationError";
+  }
+}
+
 /** Placeholder returned instead of secret values. */
 export const SECRET_MASK = "••••••••";
 /** Typing this into a secret field clears it. */
 export const SECRET_CLEAR = "-";
+
+/** Only the platform key is newly encrypted; legacy runtime secrets keep their format. */
+const ENCRYPTED_SECRET_PREFIX = "enc:";
+
+function isEncryptedPlatformSecret(raw: unknown): raw is string {
+  return typeof raw === "string" && raw.startsWith(`${ENCRYPTED_SECRET_PREFIX}v1.`);
+}
 
 export interface SettingItemView {
   key: RuntimeSettingKey;
@@ -100,6 +115,9 @@ function maskIfSecret(spec: SettingSpec, v: SettingValue): SettingValue {
  */
 export class RuntimeConfigManager {
   private readonly envDefaults: Record<RuntimeSettingKey, SettingValue>;
+  /** Origins loaded from .env are fixed; one runtime public origin may sit on top. */
+  private readonly envCorsOrigins: Set<string>;
+  private runtimePublicOrigin: string | null = null;
   private overrides: Partial<Record<RuntimeSettingKey, SettingValue>> = {};
   private updatedAt = "";
   private updatedBy = "";
@@ -108,6 +126,8 @@ export class RuntimeConfigManager {
   private lastSeen = "";
   /** Dedupes the read-failure log line across poll ticks. */
   private lastReadError = "";
+  /** Surfaced in the admin warnings when this node cannot use the shared key. */
+  private platformKeyDecryptError = false;
   private log: (msg: string) => void;
 
   constructor(
@@ -118,10 +138,61 @@ export class RuntimeConfigManager {
   ) {
     this.log = log ?? ((m) => console.log(m));
     const defaults = {} as Record<RuntimeSettingKey, SettingValue>;
+    const bag = cfg as unknown as Record<string, unknown>;
     for (const spec of SETTING_SPECS) {
-      defaults[spec.key] = configToSettingValue(spec, cfg);
+      let value = configToSettingValue(spec, cfg);
+      if (
+        spec.key === "llmBaseUrl" ||
+        spec.key === "llmModel" ||
+        spec.key === "publicBaseUrl"
+      ) {
+        const normalized = coerceSetting(spec, value);
+        if (normalized !== null) {
+          value = normalized;
+          // This manager is created before services, routes, and static
+          // snapshots, so normalize their env baseline once at boot too.
+          bag[spec.key] = settingValueToConfig(spec, normalized);
+        }
+      }
+      defaults[spec.key] = value;
     }
     this.envDefaults = defaults;
+    this.envCorsOrigins = new Set(cfg.corsOrigins);
+  }
+
+  /** Decode an encrypted Redis value without ever logging its plaintext. */
+  private decodeStoredValue(key: RuntimeSettingKey, raw: unknown): unknown {
+    if (
+      key !== "llmApiKey" ||
+      !isEncryptedPlatformSecret(raw)
+    ) {
+      return raw;
+    }
+    try {
+      return decryptSecret(
+        raw.slice(ENCRYPTED_SECRET_PREFIX.length),
+        this.cfg.llmProviderSecret,
+      );
+    } catch {
+      this.platformKeyDecryptError = true;
+      this.log(
+        "[settings] encrypted llmApiKey could not be decrypted; keeping the env default",
+      );
+      return null;
+    }
+  }
+
+  private encodeStoredSecret(key: RuntimeSettingKey, plain: string): string {
+    if (key !== "llmApiKey" || !plain) return plain;
+    if (!this.cfg.llmProviderSecret || this.cfg.llmProviderSecret.length < 8) {
+      throw new RuntimeSettingsValidationError(
+        "保存平台 API Key 前，请先在 .env 配置至少 8 位的 LLM_PROVIDER_SECRET 并重启服务",
+      );
+    }
+    return `${ENCRYPTED_SECRET_PREFIX}${encryptSecret(
+      plain,
+      this.cfg.llmProviderSecret,
+    )}`;
   }
 
   /** Read Redis once and apply. Call before the HTTP server starts serving. */
@@ -197,12 +268,14 @@ export class RuntimeConfigManager {
     const raw = doc ? JSON.stringify(doc) : "";
     if (raw === this.lastSeen) return false;
     this.lastSeen = raw;
+    this.platformKeyDecryptError = false;
 
     const next: Partial<Record<RuntimeSettingKey, SettingValue>> = {};
     for (const [k, v] of Object.entries(doc?.values ?? {})) {
       if (!isRuntimeSettingKey(k)) continue;
       const spec = SETTING_SPEC_BY_KEY.get(k)!;
-      const coerced = coerceSetting(spec, v);
+      const decoded = this.decodeStoredValue(k, v);
+      const coerced = coerceSetting(spec, decoded);
       if (coerced !== null) next[k] = coerced;
     }
     this.overrides = next;
@@ -238,6 +311,25 @@ export class RuntimeConfigManager {
         this.cfg.stickerMaxBytes * 2,
       );
     }
+    if (changed.has("publicBaseUrl")) {
+      // loadConfig() built this Set before Redis overrides were loaded. Add the
+      // effective origin so the new host can call credentialed APIs immediately.
+      // The env origin remains as a migration alias until .env is reconciled.
+      if (
+        this.runtimePublicOrigin &&
+        !this.envCorsOrigins.has(this.runtimePublicOrigin)
+      ) {
+        this.cfg.corsOrigins.delete(this.runtimePublicOrigin);
+      }
+      this.runtimePublicOrigin = null;
+      try {
+        const origin = new URL(this.cfg.publicBaseUrl).origin;
+        this.cfg.corsOrigins.add(origin);
+        if (!this.envCorsOrigins.has(origin)) this.runtimePublicOrigin = origin;
+      } catch {
+        /* coerceSetting already rejects malformed runtime URLs */
+      }
+    }
     if (!changed.size) return false;
     try {
       this.applyFn(changed, this.cfg);
@@ -258,6 +350,11 @@ export class RuntimeConfigManager {
   private warnings(): string[] {
     const out: string[] = [];
     const c = this.cfg;
+    if (this.platformKeyDecryptError) {
+      out.push(
+        "平台 API Key 无法解密，本节点已回退到 .env；请确认所有节点使用相同的 LLM_PROVIDER_SECRET",
+      );
+    }
     if (c.leaseTtlSec <= c.leaseRenewSec) {
       out.push(
         `租约 TTL(${c.leaseTtlSec}s) 必须明显大于续约间隔(${c.leaseRenewSec}s)，否则节点会在续约前丢失租约`,
@@ -428,14 +525,24 @@ export class RuntimeConfigManager {
         // Never let the masked placeholder round-trip back in as a real value.
         if (!s || s === SECRET_MASK) continue;
         const nextSecret = s === SECRET_CLEAR ? "" : s;
-        if (values[k] !== nextSecret) {
-          values[k] = nextSecret;
+        const currentSecret = this.decodeStoredValue(k, values[k]);
+        const migratePlaintextPlatformKey =
+          k === "llmApiKey" &&
+          typeof values[k] === "string" &&
+          Boolean(values[k]) &&
+          !isEncryptedPlatformSecret(values[k]);
+        if (currentSecret !== nextSecret || migratePlaintextPlatformKey) {
+          values[k] = this.encodeStoredSecret(k, nextSecret);
           changed.push(k);
         }
         continue;
       }
       const coerced = coerceSetting(spec, rawValue);
-      if (coerced === null) continue;
+      if (coerced === null) {
+        throw new RuntimeSettingsValidationError(
+          `${spec.label} 的值无效，请检查格式`,
+        );
+      }
       // Setting a key back to its env default drops the override entirely,
       // so a later .env change is picked up again.
       if (coerced === this.envDefaults[k]) {

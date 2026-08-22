@@ -220,7 +220,7 @@ pnpm dev
 |----------|------|
 | `TOOLS_BASE_URL` | 工具服务根地址（HF Space / 自托管容器） |
 | `TOOLS_API_KEY` | 与工具服务共享的调用密钥 |
-| `LLM_PROVIDER_SECRET` | 加密用户保存的自定义 API Key（必填，否则无法添加连接） |
+| `LLM_PROVIDER_SECRET` | 加密用户自定义 Key 与后台保存的平台 Key（必填，否则两者都无法落库） |
 | `WEB_SEARCH_ENABLED` | 全局搜索开关；人设还需自行开启 |
 
 用户路径：`/app` → **我的模型** 添加连接 → 人设编辑器里选择该连接 / 勾选联网搜索。
@@ -268,7 +268,7 @@ API 与 iLink Worker **同进程**（单镜像 / 单容器）。
 | 无 AI 回复 | 检查 LLM_API_KEY、用户是否批准 |
 | `at capacity` / 部分 bot 不 poll | 调高 `MAX_BOTS_PER_WORKER` |
 | 自定义模型报 TOOLS_BASE_URL required | 部署工具服务并配置 `TOOLS_BASE_URL` / `TOOLS_API_KEY` |
-| 添加模型连接 503 | 未设置 `LLM_PROVIDER_SECRET` |
+| 保存平台 Key / 添加模型连接 503 | 未设置 `LLM_PROVIDER_SECRET` |
 | chatflow `http_blocked` | 目标域名不在 tools host / `CHATFLOW_HTTP_ALLOWLIST`；或命中内网段（报文里带 `private host blocked` 与原因）；或重定向跳进内网 |
 | chatflow http 节点全部 `resolves to ...` 被拦 | 本机 DNS 在劫持解析（把所有域名答成 CGNAT/`198.18` 之类占位地址）。先 `nslookup` 确认，再排查 resolver，不要直接放宽白名单 |
 | chatflow `search_disabled` | 人设未开搜索，或 `WEB_SEARCH_ENABLED` / TOOLS 未配 |

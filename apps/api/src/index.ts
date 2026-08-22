@@ -286,7 +286,14 @@ async function main(): Promise<void> {
     },
   });
 
-  runtimeTargets = { chat, tryChat, worker, activityBus };
+  runtimeTargets = {
+    platformLlm: llm,
+    visionLlm,
+    chat,
+    tryChat,
+    worker,
+    activityBus,
+  };
   settings.start();
 
   const loginSessions = new BotLoginSessionManager(db, worker);
