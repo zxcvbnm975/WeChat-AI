@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { describe, it } from "node:test";
 import {
   buildReleaseMeta,
   computePackSha256,
   diffReleaseFiles,
+  assertReleaseSignature,
+  otaPublicKeyId,
+  releaseSignaturePayload,
   sha256Buffer,
+  verifyReleaseSignature,
 } from "./ota-repos.js";
 
 describe("ota-repos pure helpers", () => {
@@ -57,5 +62,42 @@ describe("ota-repos pure helpers", () => {
     const h = sha256Buffer(Buffer.from("hello"));
     assert.equal(h.length, 64);
     assert.equal(h, sha256Buffer(Buffer.from("hello")));
+  });
+
+  it("verifies an offline Ed25519 release signature and rejects tampering", () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    const unsigned = buildReleaseMeta({
+      version: "1.2.3",
+      files: [
+        { path: "apps/api/src/index.ts", sha256: "d".repeat(64), size: 42 },
+      ],
+    });
+    const signed = {
+      ...unsigned,
+      signature: {
+        algorithm: "ed25519" as const,
+        keyId: otaPublicKeyId(publicPem),
+        value: sign(null, releaseSignaturePayload(unsigned), privateKey).toString("base64"),
+      },
+    };
+    assert.equal(verifyReleaseSignature(signed, publicPem), true);
+    assert.doesNotThrow(() =>
+      assertReleaseSignature(signed, { publicKeyPem: publicPem, required: true }),
+    );
+    assert.equal(
+      verifyReleaseSignature({ ...signed, totalBytes: signed.totalBytes + 1 }, publicPem),
+      false,
+    );
+    assert.throws(
+      () => assertReleaseSignature(unsigned, { publicKeyPem: publicPem, required: true }),
+      /ota_signature_required/,
+    );
+  });
+
+  it("rejects a non-Ed25519 OTA trust key", () => {
+    const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    assert.throws(() => otaPublicKeyId(pem), /must_be_ed25519/);
   });
 });

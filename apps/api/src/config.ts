@@ -70,6 +70,10 @@ export interface AppConfig {
   llmBaseUrl: string;
   llmApiKey: string;
   llmModel: string;
+  /** Env-only exception for a deliberately self-hosted private LLM endpoint. */
+  llmAllowPrivateNetwork: boolean;
+  /** Env-only exception for a deliberately non-TLS LLM endpoint. */
+  llmAllowInsecureHttp: boolean;
   /**
    * HF / tools gateway (user custom LLM egress + web search).
    * Main site never dials user custom base_url; only this host.
@@ -118,9 +122,28 @@ export interface AppConfig {
   /** Concurrent LLM/reply jobs */
   replyConcurrency: number;
   inboxMaxLen: number;
+  /** Pending Stream job idle time before another worker may reclaim it. */
+  inboxClaimIdleSec: number;
+  /** Delivery budget before a poison job is moved to the dead-letter Stream. */
+  inboxMaxDeliveries: number;
+  inboxDeadLetterMaxLen: number;
+  /** Seconds to drain claimed replies before making them immediately reclaimable. */
+  inboxShutdownGraceSec: number;
   logLevel: LogLevel;
   /** Requests slower than this are logged at warn even when they succeed */
   logSlowRequestMs: number;
+  /** Fleet-wide Redis Lua rate limiting. */
+  rateLimitEnabled: boolean;
+  /** Env-only HMAC key; raw IP/user identifiers never enter Redis keys. */
+  rateLimitKeySecret: string;
+  /** Shared with cloudflare-worker; authenticates CF-Connecting-IP. */
+  originProxySecret: string;
+  rateLimitAuthLoginPerMinute: number;
+  rateLimitAuthRegisterPerMinute: number;
+  rateLimitAuthOauthPerMinute: number;
+  rateLimitInvitePeekPerMinute: number;
+  rateLimitTryChatPerMinute: number;
+  rateLimitCdnPerMinute: number;
   peerRatePerMinute: number;
   repoRoot: string;
   publicBaseUrl: string;
@@ -128,8 +151,8 @@ export interface AppConfig {
   adminIds: Set<string>;
   cookieSecure: boolean;
   /**
-   * Allowed browser Origins for credentialed CORS on /api/v1.
-   * Defaults to PUBLIC_BASE_URL origin. Empty list = same-origin only (no ACAO).
+   * Extra browser Origins for credentialed CORS on /api/v1.
+   * The current PUBLIC_BASE_URL origin is allowed separately at request time.
    */
   corsOrigins: Set<string>;
   /** Split AI reply into multiple WeChat bubbles */
@@ -271,12 +294,34 @@ export interface AppConfig {
   otaAllowInstall: boolean;
   /** Staging dir for OTA writes (absolute or relative to repo root) */
   otaStagingDir: string;
+  /** Env-only Ed25519 trust root. Never editable from the admin panel. */
+  otaSigningPublicKey: string;
+  /** Reject unsigned packs when true. */
+  otaRequireSignature: boolean;
+  otaRolloutCanaryCount: number;
+  otaRolloutBatchSize: number;
+  otaRolloutBakeSec: number;
+  otaRolloutNodeTimeoutSec: number;
+  /** Local boot must stay healthy this long before deleting its backup. */
+  otaBootStabilitySec: number;
   /** Admin live activity stream (SSE) */
   dataStreamEnabled: boolean;
   /** Redis command sample rate for stream (0–1) */
   dataStreamRedisSample: number;
   /** Process-local max stream events per second */
   dataStreamMaxEps: number;
+  /** Protected Prometheus scrape endpoint. Env-only operational boundary. */
+  metricsEnabled: boolean;
+  metricsToken: string;
+  /** Lightweight OTLP/HTTP JSON exporter (empty endpoints disable it). */
+  otelExporterEndpoint: string;
+  otelMetricsEndpoint: string;
+  otelTracesEndpoint: string;
+  otelHeaders: string;
+  otelProtocol: string;
+  otelServiceName: string;
+  otelExportIntervalMs: number;
+  otelTraceSampleRate: number;
 }
 
 /** Read OTA-written version file (monorepo root `.wa-version`). */
@@ -300,6 +345,22 @@ export function readPackageJsonVersion(repoRoot: string): string | null {
     return v || null;
   } catch {
     return null;
+  }
+}
+
+export function resolveOtaSigningPublicKey(
+  env: NodeJS.ProcessEnv,
+  repoRoot: string,
+): string {
+  const inline = (env.OTA_SIGNING_PUBLIC_KEY ?? "").trim();
+  if (inline) return inline.replace(/\\n/g, "\n");
+  const file = (env.OTA_SIGNING_PUBLIC_KEY_FILE ?? "").trim();
+  if (!file) return "";
+  try {
+    const abs = path.isAbsolute(file) ? file : path.join(repoRoot, file);
+    return fs.readFileSync(abs, "utf8").trim();
+  } catch {
+    return "";
   }
 }
 
@@ -337,11 +398,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     env.PUBLIC_BASE_URL ??
     `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${port}`;
   const corsOrigins = new Set<string>();
-  try {
-    corsOrigins.add(new URL(publicBaseUrl).origin);
-  } catch {
-    /* ignore bad PUBLIC_BASE_URL */
-  }
   if (env.CORS_ORIGINS) {
     for (const part of env.CORS_ORIGINS.split(",")) {
       const o = part.trim();
@@ -354,6 +410,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       }
     }
   }
+  const otaSigningPublicKey = resolveOtaSigningPublicKey(env, repoRoot);
   return {
     host,
     port,
@@ -438,6 +495,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     llmBaseUrl: env.LLM_BASE_URL ?? "https://api.openai.com/v1",
     llmApiKey: env.LLM_API_KEY ?? "",
     llmModel: env.LLM_MODEL ?? "gpt-4o-mini",
+    llmAllowPrivateNetwork: env.LLM_ALLOW_PRIVATE_NETWORK === "true",
+    llmAllowInsecureHttp: env.LLM_ALLOW_INSECURE_HTTP === "true",
     toolsBaseUrl: (env.TOOLS_BASE_URL ?? "").trim().replace(/\/+$/, ""),
     toolsApiKey: (env.TOOLS_API_KEY ?? "").trim(),
     toolsTimeoutMs: Number(env.TOOLS_TIMEOUT_MS ?? "60000"),
@@ -465,10 +524,47 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     workerWeightTtlSec: Number(env.WORKER_WEIGHT_TTL_SEC ?? "3600"),
     replyConcurrency: Number(env.REPLY_CONCURRENCY ?? "16"),
     inboxMaxLen: Number(env.INBOX_MAX_LEN ?? "20000"),
+    inboxClaimIdleSec: Number(env.INBOX_CLAIM_IDLE_SEC ?? "600"),
+    inboxMaxDeliveries: Number(env.INBOX_MAX_DELIVERIES ?? "5"),
+    inboxDeadLetterMaxLen: Number(env.INBOX_DEAD_LETTER_MAX_LEN ?? "5000"),
+    inboxShutdownGraceSec: Number(env.INBOX_SHUTDOWN_GRACE_SEC ?? "20"),
     logLevel: resolveLogLevel(env.LOG_LEVEL),
     logSlowRequestMs: Math.max(
       50,
       Number(env.LOG_SLOW_REQUEST_MS ?? "1000") || 1000,
+    ),
+    rateLimitEnabled: env.RATE_LIMIT_ENABLED !== "false",
+    rateLimitKeySecret: (
+      env.RATE_LIMIT_KEY_SECRET ??
+      env.LLM_PROVIDER_SECRET ??
+      env.WECHAT_AI_TOKEN ??
+      env.REDIS_URL ??
+      "wechat-ai-development-rate-limit"
+    ).trim(),
+    originProxySecret: (env.ORIGIN_PROXY_SECRET ?? "").trim(),
+    rateLimitAuthLoginPerMinute: Math.max(
+      1,
+      Number(env.RATE_LIMIT_AUTH_LOGIN_PER_MINUTE ?? "20") || 20,
+    ),
+    rateLimitAuthRegisterPerMinute: Math.max(
+      1,
+      Number(env.RATE_LIMIT_AUTH_REGISTER_PER_MINUTE ?? "10") || 10,
+    ),
+    rateLimitAuthOauthPerMinute: Math.max(
+      1,
+      Number(env.RATE_LIMIT_AUTH_OAUTH_PER_MINUTE ?? "20") || 20,
+    ),
+    rateLimitInvitePeekPerMinute: Math.max(
+      1,
+      Number(env.RATE_LIMIT_INVITE_PEEK_PER_MINUTE ?? "40") || 40,
+    ),
+    rateLimitTryChatPerMinute: Math.max(
+      1,
+      Number(env.RATE_LIMIT_TRY_CHAT_PER_MINUTE ?? "10") || 10,
+    ),
+    rateLimitCdnPerMinute: Math.max(
+      1,
+      Number(env.RATE_LIMIT_CDN_PER_MINUTE ?? "120") || 120,
     ),
     peerRatePerMinute: Number(env.PEER_RATE_PER_MINUTE ?? "20"),
     splitReply: env.SPLIT_REPLY !== "false",
@@ -495,11 +591,64 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     otaAllowInstall: env.OTA_ALLOW_INSTALL !== "false",
     otaStagingDir: (env.OTA_STAGING_DIR ?? ".wa-update-staging").trim() ||
       ".wa-update-staging",
+    otaSigningPublicKey,
+    otaRequireSignature:
+      env.OTA_REQUIRE_SIGNATURE === "true" ||
+      (env.OTA_REQUIRE_SIGNATURE !== "false" && Boolean(otaSigningPublicKey)),
+    otaRolloutCanaryCount: Math.max(
+      1,
+      Number(env.OTA_ROLLOUT_CANARY_COUNT ?? "1") || 1,
+    ),
+    otaRolloutBatchSize: Math.max(
+      1,
+      Number(env.OTA_ROLLOUT_BATCH_SIZE ?? "3") || 3,
+    ),
+    otaRolloutBakeSec: Math.max(
+      5,
+      Number(env.OTA_ROLLOUT_BAKE_SEC ?? "60") || 60,
+    ),
+    otaRolloutNodeTimeoutSec: Math.max(
+      60,
+      Number(env.OTA_ROLLOUT_NODE_TIMEOUT_SEC ?? "600") || 600,
+    ),
+    otaBootStabilitySec: Math.min(
+      120,
+      Math.max(5, Number(env.OTA_BOOT_STABILITY_SEC ?? "30") || 30),
+    ),
     dataStreamEnabled: env.DATA_STREAM_ENABLED !== "false",
     dataStreamRedisSample: Math.min(
       1,
       Math.max(0, Number(env.DATA_STREAM_REDIS_SAMPLE ?? "0.08")),
     ),
     dataStreamMaxEps: Math.max(5, Number(env.DATA_STREAM_MAX_EPS ?? "80")),
+    metricsEnabled: env.METRICS_ENABLED === "true",
+    metricsToken: (env.METRICS_TOKEN ?? "").trim(),
+    otelExporterEndpoint: (env.OTEL_EXPORTER_OTLP_ENDPOINT ?? "").trim(),
+    otelMetricsEndpoint: (env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT ?? "").trim(),
+    otelTracesEndpoint: (env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ?? "").trim(),
+    otelHeaders: (env.OTEL_EXPORTER_OTLP_HEADERS ?? "").trim(),
+    otelProtocol: (env.OTEL_EXPORTER_OTLP_PROTOCOL ?? "http/json").trim().toLowerCase(),
+    otelServiceName: (env.OTEL_SERVICE_NAME ?? "wechat-ai").trim() || "wechat-ai",
+    otelExportIntervalMs: Math.max(
+      5_000,
+      Number(env.OTEL_METRIC_EXPORT_INTERVAL ?? "30000") || 30_000,
+    ),
+    otelTraceSampleRate: Math.min(
+      1,
+      Math.max(0, Number(env.OTEL_TRACES_SAMPLER_ARG ?? "0.1") || 0),
+    ),
   };
+}
+
+/** Current main-domain origin plus explicit CORS_ORIGINS entries. */
+export function isCorsOriginAllowed(
+  cfg: Pick<AppConfig, "publicBaseUrl" | "corsOrigins">,
+  origin: string,
+): boolean {
+  if (cfg.corsOrigins.has(origin)) return true;
+  try {
+    return new URL(cfg.publicBaseUrl).origin === origin;
+  } catch {
+    return false;
+  }
 }

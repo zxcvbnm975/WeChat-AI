@@ -5,11 +5,13 @@
   "description": "Multi-user WeChat roleplay via iLink + Redis + LINUX DO OAuth",
   "packageManager": "pnpm@11.15.0",
   "scripts": {
+    "accept": "node scripts/accept.mjs",
     "build": "pnpm -r run build",
     "dev": "pnpm --filter @wechat-ai/api dev",
     "db:seed": "pnpm --filter @wechat-ai/db seed",
     "db:migrate": "pnpm db:seed",
     "diag": "pnpm --filter @wechat-ai/api diag",
+    "ilink:login": "pnpm --filter @wechat-ai/api ilink:login",
     "typecheck": "pnpm -r run typecheck",
     "test": "pnpm -r run test",
     "release:pack": "node scripts/release-pack.mjs",

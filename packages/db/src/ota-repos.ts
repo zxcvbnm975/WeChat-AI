@@ -1,4 +1,8 @@
-import { createHash } from "node:crypto";
+import {
+  createHash,
+  createPublicKey,
+  verify as verifySignature,
+} from "node:crypto";
 import type { RedisStore } from "./client.js";
 import { nowIso } from "./client.js";
 import { K } from "./keys.js";
@@ -24,6 +28,14 @@ export interface ReleaseFileEntry {
   size: number;
 }
 
+export interface ReleaseSignature {
+  algorithm: "ed25519";
+  /** sha256(SPKI DER), shortened for key rotation / operator display. */
+  keyId: string;
+  /** Base64 Ed25519 signature over releaseSignaturePayload(). */
+  value: string;
+}
+
 export interface ReleaseMeta {
   version: string;
   createdAt: string;
@@ -34,6 +46,8 @@ export interface ReleaseMeta {
   /** Hash of sorted "path:sha256" lines for integrity */
   packSha256: string;
   fileCount: number;
+  /** Optional offline signature. Trust policy remains env-only on every node. */
+  signature?: ReleaseSignature | null;
 }
 
 export interface ReleaseBlobMeta {
@@ -58,6 +72,9 @@ export interface NodeUpdateJob {
   requestedByUsername?: string | null;
   /** Force re-apply even if already on version */
   force?: boolean;
+  /** Durable rollout correlation for gray release / rollback. */
+  rolloutId?: string | null;
+  rollback?: boolean;
 }
 
 export interface NodeUpdateStatus {
@@ -85,6 +102,77 @@ export function computePackSha256(files: ReleaseFileEntry[]): string {
   return createHash("sha256").update(lines, "utf8").digest("hex");
 }
 
+/** Stable bytes signed offline; deliberately excludes server-side createdAt/by. */
+export function releaseSignaturePayload(
+  release: Pick<
+    ReleaseMeta,
+    "version" | "files" | "packSha256" | "fileCount" | "totalBytes" | "requiresInstall"
+  >,
+): Buffer {
+  const files = [...release.files]
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .map((f) => `${f.path}\0${f.sha256.toLowerCase()}\0${Math.floor(f.size)}`)
+    .join("\n");
+  return Buffer.from(
+    [
+      "wechat-ai-ota-release-v1",
+      release.version,
+      release.packSha256.toLowerCase(),
+      String(release.fileCount),
+      String(release.totalBytes),
+      release.requiresInstall ? "1" : "0",
+      files,
+    ].join("\n"),
+    "utf8",
+  );
+}
+
+export function otaPublicKeyId(publicKeyPem: string): string {
+  const key = createPublicKey(publicKeyPem);
+  if (key.asymmetricKeyType !== "ed25519") {
+    throw new Error("ota_signing_key_must_be_ed25519");
+  }
+  const der = key.export({ type: "spki", format: "der" });
+  return createHash("sha256").update(der).digest("hex").slice(0, 24);
+}
+
+export function verifyReleaseSignature(
+  release: ReleaseMeta,
+  publicKeyPem: string,
+): boolean {
+  const sig = release.signature;
+  if (!sig || sig.algorithm !== "ed25519") return false;
+  try {
+    if (sig.keyId !== otaPublicKeyId(publicKeyPem)) return false;
+    const bytes = Buffer.from(sig.value, "base64");
+    if (!bytes.length) return false;
+    return verifySignature(
+      null,
+      releaseSignaturePayload(release),
+      createPublicKey(publicKeyPem),
+      bytes,
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Enforce the env-owned OTA trust root at upload and again on every node. */
+export function assertReleaseSignature(
+  release: ReleaseMeta,
+  opts: { publicKeyPem?: string | null; required?: boolean },
+): void {
+  const publicKey = opts.publicKeyPem?.trim() ?? "";
+  if (!release.signature) {
+    if (opts.required) throw new Error("ota_signature_required");
+    return;
+  }
+  if (!publicKey) throw new Error("ota_signing_public_key_missing");
+  if (!verifyReleaseSignature(release, publicKey)) {
+    throw new Error("ota_signature_invalid");
+  }
+}
+
 export function sha256Buffer(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
@@ -94,6 +182,7 @@ export function buildReleaseMeta(input: {
   files: ReleaseFileEntry[];
   createdBy?: string | null;
   createdAt?: string;
+  signature?: ReleaseSignature | null;
 }): ReleaseMeta {
   const version = input.version.trim();
   if (!isValidReleaseVersion(version)) {
@@ -117,7 +206,7 @@ export function buildReleaseMeta(input: {
       size: Math.floor(f.size),
     });
   }
-  files.sort((a, b) => a.path.localeCompare(b.path));
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   // dedupe paths
   for (let i = 1; i < files.length; i++) {
     if (files[i]!.path === files[i - 1]!.path) {
@@ -135,6 +224,7 @@ export function buildReleaseMeta(input: {
     totalBytes,
     packSha256: computePackSha256(files),
     fileCount: files.length,
+    signature: input.signature ?? null,
   };
 }
 
@@ -391,6 +481,8 @@ export function releaseSummary(meta: ReleaseMeta | null): {
   requiresInstall: boolean;
   createdAt: string | null;
   createdBy: string | null;
+  signed: boolean;
+  signatureKeyId: string | null;
 } {
   if (!meta) {
     return {
@@ -400,6 +492,8 @@ export function releaseSummary(meta: ReleaseMeta | null): {
       requiresInstall: false,
       createdAt: null,
       createdBy: null,
+      signed: false,
+      signatureKeyId: null,
     };
   }
   return {
@@ -409,5 +503,7 @@ export function releaseSummary(meta: ReleaseMeta | null): {
     requiresInstall: meta.requiresInstall,
     createdAt: meta.createdAt,
     createdBy: meta.createdBy ?? null,
+    signed: Boolean(meta.signature),
+    signatureKeyId: meta.signature?.keyId ?? null,
   };
 }

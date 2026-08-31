@@ -48,6 +48,10 @@ REDIS_L1_CACHE=true
 REDIS_KEEPALIVE_MS=10000
 ```
 
+回复队列使用 Redis Streams 的 `XREADGROUP` / `XAUTOCLAIM`，因此自建 Redis
+至少需要 **6.2**。每个 API/Worker 进程只建立一条专用阻塞读取连接；普通命令
+仍走主连接，不会被队列等待阻塞。使用托管 Redis 时，部署前确认其允许上述命令。
+
 ## 延迟优化建议
 
 | 项 | 说明 |

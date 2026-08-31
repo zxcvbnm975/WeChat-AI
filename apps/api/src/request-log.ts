@@ -34,7 +34,7 @@ export interface RequestLogInput {
  * few seconds, so a successful probe logs nothing — a failing one still does,
  * which is the only time anyone wants to read them.
  */
-const QUIET_PATHS = new Set(["/health", "/health/ready"]);
+const QUIET_PATHS = new Set(["/health", "/health/ready", "/metrics"]);
 
 /**
  * Long-lived responses, where elapsed time measures how long a client stayed

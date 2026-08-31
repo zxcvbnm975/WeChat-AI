@@ -19,10 +19,39 @@ export interface InboundJob {
   /** true when user sent non-text without usable transcript */
   mediaOnly: boolean;
   enqueuedAt: string;
+  /** Per bot+peer monotonic sequence, assigned atomically with XADD. */
+  peerSequence?: number;
+  /** AES-GCM ciphertext containing media coordinates; never plaintext in Redis. */
+  sealedMediaRefs?: string;
 }
+
+export const INBOUND_CONSUMER_GROUP = "reply-workers-v1";
+
+export interface InboundStreamDelivery<T extends InboundJob = InboundJob> {
+  streamId: string;
+  /** Null only when a legacy/corrupt payload could not be decoded. */
+  job: T | null;
+  raw: string;
+  deliveries: number;
+}
+
+export interface InboundDeadLetter {
+  id: string;
+  sourceId: string;
+  job: InboundJob | null;
+  error: string;
+  deliveries: number;
+  failedAt: string;
+}
+
+export type ReplayInboundDeadLetterResult =
+  | { ok: true; streamId: string }
+  | { ok: false; reason: "not_found" | "full" | "invalid" };
 
 export interface WorkerMeta {
   id: string;
+  /** Per-process owner token; prevents an old shutdown from deleting new meta. */
+  instanceToken?: string;
   hostname: string;
   pid: number;
   maxBots: number;
@@ -43,6 +72,97 @@ export interface WorkerMeta {
    */
   weight?: number;
 }
+
+/** Process-instance identity stored in every bot lease. */
+export interface WorkerLeaseIdentity {
+  workerId: string;
+  /** Random per process start; never reuse even when WORKER_ID is stable. */
+  token: string;
+}
+
+export function encodeWorkerLeaseOwner(owner: WorkerLeaseIdentity): string {
+  return JSON.stringify({ workerId: owner.workerId, token: owner.token });
+}
+
+export function decodeWorkerLeaseOwner(
+  raw: string | null | undefined,
+): WorkerLeaseIdentity | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as Partial<WorkerLeaseIdentity>;
+    if (
+      typeof value.workerId === "string" &&
+      value.workerId &&
+      typeof value.token === "string" &&
+      value.token
+    ) {
+      return { workerId: value.workerId, token: value.token };
+    }
+  } catch {
+    // Legacy leases stored only workerId. They remain visible but cannot be
+    // renewed/released by a new process token and will age out naturally.
+    return { workerId: raw, token: "" };
+  }
+  return null;
+}
+
+const CLAIM_BOT_LEASE_LUA = `
+if redis.call("set", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2]), "NX") then
+  redis.call("sadd", KEYS[2], ARGV[3])
+  return 1
+end
+return 0
+`;
+
+const RENEW_BOT_LEASE_LUA = `
+local current = redis.call("get", KEYS[1])
+if current == ARGV[1] then
+  redis.call("expire", KEYS[1], tonumber(ARGV[2]))
+  redis.call("sadd", KEYS[2], ARGV[3])
+  return 1
+end
+if not current then
+  redis.call("srem", KEYS[2], ARGV[3])
+end
+return 0
+`;
+
+const RELEASE_BOT_LEASE_LUA = `
+local current = redis.call("get", KEYS[1])
+if current == ARGV[1] then
+  redis.call("del", KEYS[1])
+  redis.call("srem", KEYS[2], ARGV[2])
+  return 1
+end
+if not current then
+  redis.call("srem", KEYS[2], ARGV[2])
+end
+return 0
+`;
+
+const UNREGISTER_WORKER_LUA = `
+local raw = redis.call("get", KEYS[1])
+if not raw then return 0 end
+local ok, meta = pcall(cjson.decode, raw)
+if not ok or meta["instanceToken"] ~= ARGV[2] then return 0 end
+redis.call("del", KEYS[1])
+redis.call("srem", KEYS[2], ARGV[1])
+redis.call("del", KEYS[3])
+return 1
+`;
+
+const REAP_DEAD_WORKER_LUA = `
+if redis.call("exists", KEYS[1]) == 1 then return 0 end
+redis.call("srem", KEYS[2], ARGV[1])
+redis.call("del", KEYS[3])
+return 1
+`;
+
+const REGISTER_WORKER_LUA = `
+redis.call("sadd", KEYS[1], ARGV[1])
+redis.call("set", KEYS[2], ARGV[2], "EX", tonumber(ARGV[3]))
+return 1
+`;
 
 // ── Admin load weight (per-node share of the pollable bots) ──────────
 
@@ -521,13 +641,24 @@ export async function listFleetNodes(
   const lists = metas.length
     ? await db.smembersMany(metas.map((m) => K.workerBots(m.id)))
     : [];
+  const leaseCandidates = [...new Set(lists.flat())];
+  const leaseValues = leaseCandidates.length
+    ? await db.mgetStrings(leaseCandidates.map((id) => K.botLease(id)))
+    : [];
+  const actualOwnerByBot = new Map<string, string>();
+  leaseCandidates.forEach((botId, i) => {
+    const owner = decodeWorkerLeaseOwner(leaseValues[i]);
+    if (owner) actualOwnerByBot.set(botId, owner.workerId);
+  });
   const seen = new Set<string>();
   const out: FleetNodeView[] = [];
   const staleFenceIds: string[] = [];
 
   metas.forEach((m, i) => {
     seen.add(m.id);
-    const leasedBotIds = lists[i] ?? [];
+    const leasedBotIds = (lists[i] ?? []).filter(
+      (botId) => actualOwnerByBot.get(botId) === m.id,
+    );
     let online = true;
     try {
       const t = Date.parse(m.updatedAt);
@@ -710,7 +841,8 @@ export async function getBotLeaseOwner(
   db: RedisStore,
   botId: string,
 ): Promise<string | null> {
-  return (await db.redis.get(K.botLease(botId))) as string | null;
+  const raw = (await db.redis.get(K.botLease(botId))) as string | null;
+  return decodeWorkerLeaseOwner(raw)?.workerId ?? null;
 }
 
 /** Map botId → workerId for all currently leased bots. */
@@ -722,11 +854,13 @@ export async function listLeasedBots(
   const lists = await db.smembersMany(
     workerIds.map((id) => K.workerBots(id)),
   );
+  const candidates = [...new Set(lists.flat())];
+  if (!candidates.length) return {};
+  const owners = await db.mgetStrings(candidates.map((id) => K.botLease(id)));
   const out: Record<string, string> = {};
-  workerIds.forEach((wid, i) => {
-    for (const botId of lists[i] ?? []) {
-      out[botId] = wid;
-    }
+  candidates.forEach((botId, i) => {
+    const owner = decodeWorkerLeaseOwner(owners[i]);
+    if (owner) out[botId] = owner.workerId;
   });
   return out;
 }
@@ -749,9 +883,27 @@ export async function listWorkerMetas(db: RedisStore): Promise<WorkerMeta[]> {
  * Uses pipelines so hundreds of bots are a few RTTs (critical on Upstash).
  * Returns newly claimed bot ids (not ones already owned).
  */
+export async function claimBotLease(
+  db: RedisStore,
+  owner: WorkerLeaseIdentity,
+  botId: string,
+  ttlSec: number,
+): Promise<boolean> {
+  const claimed = await db.redis.eval(
+    CLAIM_BOT_LEASE_LUA,
+    2,
+    K.botLease(botId),
+    K.workerBots(owner.workerId),
+    encodeWorkerLeaseOwner(owner),
+    String(Math.max(1, Math.floor(ttlSec))),
+    botId,
+  );
+  return Number(claimed) === 1;
+}
+
 export async function claimBotLeases(
   db: RedisStore,
-  workerId: string,
+  owner: WorkerLeaseIdentity,
   slots: number,
   ttlSec: number,
 ): Promise<string[]> {
@@ -768,6 +920,8 @@ export async function claimBotLeases(
   }
 
   const claimed: string[] = [];
+  const encodedOwner = encodeWorkerLeaseOwner(owner);
+  const workerSet = K.workerBots(owner.workerId);
   const batchSize = 80;
   let offset = 0;
   while (claimed.length < slots && offset < pollable.length) {
@@ -780,29 +934,31 @@ export async function claimBotLeases(
 
     const pipe = db.redis.pipeline();
     for (const botId of batch) {
-      pipe.set(K.botLease(botId), workerId, "EX", ttlSec, "NX");
+      pipe.eval(
+        CLAIM_BOT_LEASE_LUA,
+        2,
+        K.botLease(botId),
+        workerSet,
+        encodedOwner,
+        String(Math.max(1, Math.floor(ttlSec))),
+        botId,
+      );
     }
     const res = await pipe.exec();
     const got: string[] = [];
     batch.forEach((botId, i) => {
       const row = res?.[i];
-      // ioredis: [err, result]; SET NX → "OK" | null
-      if (row && !row[0] && row[1] === "OK") got.push(botId);
+      if (row && !row[0] && Number(row[1]) === 1) got.push(botId);
     });
     if (got.length) {
       const keep = got.slice(0, slots - claimed.length);
       if (keep.length) {
-        await db.redis.sadd(K.workerBots(workerId), ...keep);
         claimed.push(...keep);
       }
       // Released extras we won but don't need (capacity)
       const extra = got.slice(keep.length);
       if (extra.length) {
-        const drop = db.redis.pipeline();
-        for (const botId of extra) {
-          drop.del(K.botLease(botId));
-        }
-        await drop.exec();
+        await releaseOwnedLeasesBatch(db, owner, extra);
       }
     }
   }
@@ -812,7 +968,7 @@ export async function claimBotLeases(
 /** Renew leases we still own; drop local ownership if stolen/expired. */
 export async function renewOwnedLeases(
   db: RedisStore,
-  workerId: string,
+  owner: WorkerLeaseIdentity,
   botIds: string[],
   ttlSec: number,
 ): Promise<{ renewed: string[]; lost: string[] }> {
@@ -820,30 +976,28 @@ export async function renewOwnedLeases(
   const lost: string[] = [];
   if (!botIds.length) return { renewed, lost };
 
-  // Batch GET (one RTT)
-  const getPipe = db.redis.pipeline();
-  for (const botId of botIds) getPipe.get(K.botLease(botId));
-  const gets = await getPipe.exec();
-
-  const setPipe = db.redis.pipeline();
-  const lostIds: string[] = [];
+  const encodedOwner = encodeWorkerLeaseOwner(owner);
+  const pipe = db.redis.pipeline();
+  for (const botId of botIds) {
+    pipe.eval(
+      RENEW_BOT_LEASE_LUA,
+      2,
+      K.botLease(botId),
+      K.workerBots(owner.workerId),
+      encodedOwner,
+      String(Math.max(1, Math.floor(ttlSec))),
+      botId,
+    );
+  }
+  const rows = await pipe.exec();
   botIds.forEach((botId, i) => {
-    const row = gets?.[i];
-    const owner = row && !row[0] ? (row[1] as string | null) : null;
-    if (owner === workerId) {
-      setPipe.set(K.botLease(botId), workerId, "EX", ttlSec);
+    const row = rows?.[i];
+    if (row && !row[0] && Number(row[1]) === 1) {
       renewed.push(botId);
     } else {
-      lostIds.push(botId);
       lost.push(botId);
     }
   });
-  if (renewed.length) await setPipe.exec();
-  if (lostIds.length) {
-    const rem = db.redis.pipeline();
-    for (const botId of lostIds) rem.srem(K.workerBots(workerId), botId);
-    await rem.exec();
-  }
   return { renewed, lost };
 }
 
@@ -876,14 +1030,27 @@ export async function rebuildPollableSet(
 
 export async function releaseBotLease(
   db: RedisStore,
-  workerId: string,
+  owner: WorkerLeaseIdentity,
   botId: string,
-): Promise<void> {
-  const owner = await db.redis.get(K.botLease(botId));
-  if (owner === workerId) {
-    await db.redis.del(K.botLease(botId));
-  }
-  await db.redis.srem(K.workerBots(workerId), botId);
+): Promise<boolean> {
+  return releaseBotLeaseRaw(db, owner.workerId, encodeWorkerLeaseOwner(owner), botId);
+}
+
+async function releaseBotLeaseRaw(
+  db: RedisStore,
+  workerId: string,
+  encodedOwner: string,
+  botId: string,
+): Promise<boolean> {
+  const released = await db.redis.eval(
+    RELEASE_BOT_LEASE_LUA,
+    2,
+    K.botLease(botId),
+    K.workerBots(workerId),
+    encodedOwner,
+    botId,
+  );
+  return Number(released) === 1;
 }
 
 /**
@@ -893,26 +1060,28 @@ export async function releaseBotLease(
  */
 export async function releaseOwnedLeasesBatch(
   db: RedisStore,
-  workerId: string,
+  owner: WorkerLeaseIdentity,
   botIds: string[],
 ): Promise<string[]> {
   if (!botIds.length) return [];
-  const getPipe = db.redis.pipeline();
-  for (const botId of botIds) getPipe.get(K.botLease(botId));
-  const gets = await getPipe.exec();
-
+  const encodedOwner = encodeWorkerLeaseOwner(owner);
   const released: string[] = [];
-  const delPipe = db.redis.pipeline();
+  const pipe = db.redis.pipeline();
+  for (const botId of botIds) {
+    pipe.eval(
+      RELEASE_BOT_LEASE_LUA,
+      2,
+      K.botLease(botId),
+      K.workerBots(owner.workerId),
+      encodedOwner,
+      botId,
+    );
+  }
+  const rows = await pipe.exec();
   botIds.forEach((botId, i) => {
-    const row = gets?.[i];
-    const owner = row && !row[0] ? (row[1] as string | null) : null;
-    if (owner === workerId) {
-      delPipe.del(K.botLease(botId));
-      delPipe.srem(K.workerBots(workerId), botId);
-      released.push(botId);
-    }
+    const row = rows?.[i];
+    if (row && !row[0] && Number(row[1]) === 1) released.push(botId);
   });
-  if (released.length) await delPipe.exec();
   return released;
 }
 
@@ -1064,11 +1233,15 @@ export async function forceReleaseBotLease(
   db: RedisStore,
   botId: string,
 ): Promise<void> {
-  const owner = await db.redis.get(K.botLease(botId));
-  const pipe = db.redis.pipeline();
-  pipe.del(K.botLease(botId));
-  if (owner) pipe.srem(K.workerBots(owner), botId);
-  await pipe.exec();
+  // GET only discovers the candidate owner. The Lua compare-and-delete is the
+  // authority, so a lease acquired between these two commands is never erased.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const raw = (await db.redis.get(K.botLease(botId))) as string | null;
+    if (!raw) return;
+    const owner = decodeWorkerLeaseOwner(raw);
+    if (!owner) return;
+    if (await releaseBotLeaseRaw(db, owner.workerId, raw, botId)) return;
+  }
 }
 
 export async function registerWorker(
@@ -1079,26 +1252,80 @@ export async function registerWorker(
   // Runs on every heartbeat (~15s per node). SADD stays idempotent-but-present:
   // reapDeadWorkers / forceOfflineWorker SREM us from another process, so we
   // must keep re-asserting membership rather than doing it once at boot.
-  await db.redis
-    .pipeline()
-    .sadd(K.workersReg, meta.id)
-    .set(K.workerMeta(meta.id), JSON.stringify(meta), "EX", Math.max(1, ttlSec))
-    .exec();
+  await db.redis.eval(
+    REGISTER_WORKER_LUA,
+    2,
+    K.workersReg,
+    K.workerMeta(meta.id),
+    meta.id,
+    JSON.stringify(meta),
+    String(Math.max(1, Math.floor(ttlSec))),
+  );
 }
 
 export async function unregisterWorker(
   db: RedisStore,
-  workerId: string,
+  owner: WorkerLeaseIdentity,
 ): Promise<void> {
-  const bots = (await db.redis.smembers(K.workerBots(workerId))) as string[];
+  const bots = (await db.redis.smembers(K.workerBots(owner.workerId))) as string[];
   if (bots.length) {
-    await releaseOwnedLeasesBatch(db, workerId, bots);
+    await releaseOwnedLeasesBatch(db, owner, bots);
   }
-  await db.redis
-    .pipeline()
-    .del(K.workerBots(workerId), K.workerMeta(workerId))
-    .srem(K.workersReg, workerId)
-    .exec();
+  await db.redis.eval(
+    UNREGISTER_WORKER_LUA,
+    3,
+    K.workerMeta(owner.workerId),
+    K.workersReg,
+    K.workerBots(owner.workerId),
+    owner.workerId,
+    owner.token,
+  );
+}
+
+/** Remove a stale registry row only if no heartbeat meta exists atomically. */
+export async function reapDeadWorkerRegistration(
+  db: RedisStore,
+  workerId: string,
+): Promise<boolean> {
+  const reaped = await db.redis.eval(
+    REAP_DEAD_WORKER_LUA,
+    3,
+    K.workerMeta(workerId),
+    K.workersReg,
+    K.workerBots(workerId),
+    workerId,
+  );
+  return Number(reaped) === 1;
+}
+
+async function forceReleaseWorkerLeases(
+  db: RedisStore,
+  workerId: string,
+  botIds: string[],
+): Promise<string[]> {
+  if (!botIds.length) return [];
+  const raws = await db.mgetStrings(botIds.map((id) => K.botLease(id)));
+  const candidates = botIds.flatMap((botId, i) => {
+    const raw = raws[i];
+    const owner = decodeWorkerLeaseOwner(raw);
+    return raw && owner?.workerId === workerId ? [{ botId, raw }] : [];
+  });
+  const pipe = db.redis.pipeline();
+  for (const { botId, raw } of candidates) {
+    pipe.eval(
+      RELEASE_BOT_LEASE_LUA,
+      2,
+      K.botLease(botId),
+      K.workerBots(workerId),
+      raw,
+      botId,
+    );
+  }
+  const rows = await pipe.exec();
+  return candidates.flatMap(({ botId }, i) => {
+    const row = rows?.[i];
+    return row && !row[0] && Number(row[1]) === 1 ? [botId] : [];
+  });
 }
 
 export interface WorkerFence {
@@ -1226,7 +1453,7 @@ export async function forceOfflineWorker(
   const bots = (await db.redis.smembers(K.workerBots(id))) as string[];
   let released = 0;
   if (bots.length) {
-    const ok = await releaseOwnedLeasesBatch(db, id, bots);
+    const ok = await forceReleaseWorkerLeases(db, id, bots);
     released = ok.length;
   }
   // Drop any leftover ownership keys even if lease already gone
@@ -1258,42 +1485,578 @@ export async function publishWorkerWake(
   }
 }
 
+const ENQUEUE_INBOUND_LUA = `
+local maxLen = tonumber(ARGV[1])
+if redis.call("XLEN", KEYS[1]) >= maxLen then
+  return false
+end
+local job = cjson.decode(ARGV[2])
+local peer = tostring(job.botId) .. string.char(31) .. tostring(job.peerId)
+job.peerSequence = redis.call("HINCRBY", KEYS[2], peer, 1)
+return redis.call("XADD", KEYS[1], "*", "job", cjson.encode(job))
+`;
+
+const ACK_INBOUND_LUA = `
+local pending = redis.call("XPENDING", KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+if #pending == 0 or pending[1][2] ~= ARGV[3] then
+  return 0
+end
+local acked = redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
+redis.call("XDEL", KEYS[1], ARGV[2])
+redis.call("HDEL", KEYS[2], ARGV[2])
+redis.call("HDEL", KEYS[3], ARGV[2])
+if ARGV[4] ~= "" and tonumber(ARGV[5]) then
+  local current = tonumber(redis.call("HGET", KEYS[4], ARGV[4]) or "0")
+  if tonumber(ARGV[5]) > current then
+    redis.call("HSET", KEYS[4], ARGV[4], ARGV[5])
+  end
+  local issued = tonumber(redis.call("HGET", KEYS[5], ARGV[4]) or "0")
+  if tonumber(ARGV[5]) >= issued then
+    redis.call("HDEL", KEYS[4], ARGV[4])
+    redis.call("HDEL", KEYS[5], ARGV[4])
+  end
+end
+return acked
+`;
+
+const DEAD_LETTER_INBOUND_LUA = `
+redis.call(
+  "XADD", KEYS[2], "MAXLEN", "~", ARGV[6], "*",
+  "sourceId", ARGV[2],
+  "job", ARGV[3],
+  "error", ARGV[4],
+  "deliveries", ARGV[5],
+  "failedAt", ARGV[7]
+)
+local acked = redis.call("XACK", KEYS[1], ARGV[1], ARGV[2])
+redis.call("XDEL", KEYS[1], ARGV[2])
+redis.call("HDEL", KEYS[3], ARGV[2])
+redis.call("HDEL", KEYS[4], ARGV[2])
+if ARGV[8] ~= "" and tonumber(ARGV[9]) then
+  local current = tonumber(redis.call("HGET", KEYS[5], ARGV[8]) or "0")
+  if tonumber(ARGV[9]) > current then
+    redis.call("HSET", KEYS[5], ARGV[8], ARGV[9])
+  end
+  local issued = tonumber(redis.call("HGET", KEYS[6], ARGV[8]) or "0")
+  if tonumber(ARGV[9]) >= issued then
+    redis.call("HDEL", KEYS[5], ARGV[8])
+    redis.call("HDEL", KEYS[6], ARGV[8])
+  end
+end
+return acked
+`;
+
+const TOUCH_INBOUND_LUA = `
+local pending = redis.call("XPENDING", KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1)
+if #pending == 0 or pending[1][2] ~= ARGV[2] then
+  return 0
+end
+redis.call("XCLAIM", KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], "JUSTID")
+return 1
+`;
+
+const MIGRATE_LEGACY_INBOX_LUA = `
+local moved = 0
+local limit = tonumber(ARGV[1])
+local maxLen = tonumber(ARGV[2])
+while moved < limit and redis.call("XLEN", KEYS[2]) < maxLen do
+  local raw = redis.call("LPOP", KEYS[1])
+  if not raw then break end
+  local ok, job = pcall(cjson.decode, raw)
+  if ok and job.botId and job.peerId then
+    local peer = tostring(job.botId) .. string.char(31) .. tostring(job.peerId)
+    job.peerSequence = redis.call("HINCRBY", KEYS[3], peer, 1)
+    raw = cjson.encode(job)
+  end
+  redis.call("XADD", KEYS[2], "*", "job", raw, "migrated", "1")
+  moved = moved + 1
+end
+return moved
+`;
+
+const REPLAY_DEAD_LETTER_LUA = `
+local entries = redis.call("XRANGE", KEYS[1], ARGV[1], ARGV[1])
+if #entries == 0 then return {"not_found"} end
+if redis.call("XLEN", KEYS[2]) >= tonumber(ARGV[2]) then
+  return {"full"}
+end
+local fields = entries[1][2]
+local raw = nil
+for i = 1, #fields, 2 do
+  if fields[i] == "job" then raw = fields[i + 1] break end
+end
+if not raw then return {"invalid"} end
+local ok, job = pcall(cjson.decode, raw)
+if not ok or not job.botId or not job.peerId then return {"invalid"} end
+local peer = tostring(job.botId) .. string.char(31) .. tostring(job.peerId)
+job.peerSequence = redis.call("HINCRBY", KEYS[3], peer, 1)
+local streamId = redis.call("XADD", KEYS[2], "*", "job", cjson.encode(job))
+redis.call("XDEL", KEYS[1], ARGV[1])
+return {"ok", streamId}
+`;
+
+const PURGE_DEAD_LETTERS_LUA = `
+local count = redis.call("XLEN", KEYS[1])
+if count > 0 then redis.call("DEL", KEYS[1]) end
+return count
+`;
+
+type StreamCommandClient = Pick<RedisStore["redis"], "call">;
+
+function inboundPeerField(botId: string, peerId: string): string {
+  return `${botId}\u001f${peerId}`;
+}
+
+function parseStreamEntries(
+  value: unknown,
+): Array<{ streamId: string; raw: string }> {
+  if (!Array.isArray(value)) return [];
+  const out: Array<{ streamId: string; raw: string }> = [];
+  for (const entry of value) {
+    if (!Array.isArray(entry) || typeof entry[0] !== "string") continue;
+    const fields = entry[1];
+    if (!Array.isArray(fields)) continue;
+    let raw: string | null = null;
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      if (String(fields[i]) === "job") {
+        raw = String(fields[i + 1]);
+        break;
+      }
+    }
+    if (raw !== null) out.push({ streamId: entry[0], raw });
+  }
+  return out;
+}
+
+async function attachDeliveryCounts<T extends InboundJob>(
+  db: RedisStore,
+  entries: Array<{ streamId: string; raw: string }>,
+): Promise<Array<InboundStreamDelivery<T>>> {
+  if (entries.length === 0) return [];
+  const pipe = db.redis.pipeline();
+  for (const entry of entries) {
+    pipe.hincrby(K.inboxAttempts, entry.streamId, 1);
+  }
+  const counts = await pipe.exec();
+  return entries.map((entry, i) => {
+    let job: T | null = null;
+    try {
+      job = JSON.parse(entry.raw) as T;
+    } catch {
+      /* corrupt payload is returned for dead-lettering */
+    }
+    const result = counts?.[i]?.[1];
+    return {
+      streamId: entry.streamId,
+      job,
+      raw: entry.raw,
+      deliveries: Math.max(1, Number(result) || 1),
+    };
+  });
+}
+
+/** Create the shared consumer group once; safe to call from every replica. */
+export async function ensureInboundConsumerGroup(
+  db: RedisStore,
+  group = INBOUND_CONSUMER_GROUP,
+): Promise<void> {
+  try {
+    await db.redis.call(
+      "XGROUP",
+      "CREATE",
+      K.inboxStream,
+      group,
+      "0",
+      "MKSTREAM",
+    );
+  } catch (err) {
+    if (!String(err).includes("BUSYGROUP")) throw err;
+  }
+}
+
+/** Atomic capacity check + append. ACKed entries are deleted to free capacity. */
 export async function enqueueInbound(
   db: RedisStore,
   job: InboundJob,
   maxLen = 50_000,
 ): Promise<boolean> {
-  const len = await db.redis.llen(K.inbox);
-  if (len >= maxLen) return false;
-  await db.redis.rpush(K.inbox, JSON.stringify(job));
-  return true;
+  const id = await db.redis.eval(
+    ENQUEUE_INBOUND_LUA,
+    2,
+    K.inboxStream,
+    K.inboxPeerIssued,
+    String(Math.max(1, maxLen)),
+    JSON.stringify(job),
+  );
+  return typeof id === "string" && id.length > 0;
 }
 
 /**
- * Blocking pop one job. Returns null on timeout.
- * Uses a dedicated connection when provided (BLPOP blocks the client).
+ * Read new Stream entries for one consumer. Use a dedicated Redis connection
+ * when blockMs is non-zero so normal commands are never held behind XREADGROUP.
  */
-export async function dequeueInbound(
-  redis: { blpop: (...args: [string, number]) => Promise<[string, string] | null> },
-  timeoutSec: number,
-): Promise<InboundJob | null> {
-  const res = await redis.blpop(K.inbox, timeoutSec);
-  if (!res) return null;
-  const raw = res[1];
-  try {
-    return JSON.parse(raw) as InboundJob;
-  } catch {
-    return null;
-  }
+export async function readInbound(
+  db: RedisStore,
+  redis: StreamCommandClient,
+  consumer: string,
+  opts: { group?: string; count?: number; blockMs?: number } = {},
+): Promise<InboundStreamDelivery[]> {
+  const group = opts.group ?? INBOUND_CONSUMER_GROUP;
+  const count = Math.max(1, opts.count ?? 1);
+  const blockMs = Math.max(0, opts.blockMs ?? 2_000);
+  const response = await redis.call(
+    "XREADGROUP",
+    "GROUP",
+    group,
+    consumer,
+    "COUNT",
+    count,
+    ...(blockMs > 0 ? (["BLOCK", blockMs] as const) : []),
+    "STREAMS",
+    K.inboxStream,
+    ">",
+  );
+  if (!Array.isArray(response) || !Array.isArray(response[0])) return [];
+  const entries = parseStreamEntries(response[0][1]);
+  return attachDeliveryCounts(db, entries);
 }
 
+/** Claim jobs abandoned by a crashed/stalled consumer. Requires Redis 6.2+. */
+export async function reclaimInbound(
+  db: RedisStore,
+  redis: StreamCommandClient,
+  consumer: string,
+  minIdleMs: number,
+  count = 10,
+  group = INBOUND_CONSUMER_GROUP,
+): Promise<InboundStreamDelivery[]> {
+  const response = await redis.call(
+    "XAUTOCLAIM",
+    K.inboxStream,
+    group,
+    consumer,
+    Math.max(1, minIdleMs),
+    "0-0",
+    "COUNT",
+    Math.max(1, count),
+  );
+  if (!Array.isArray(response)) return [];
+  return attachDeliveryCounts(db, parseStreamEntries(response[1]));
+}
+
+/** ACK and delete are one Lua transaction, including retry metadata cleanup. */
+export async function ackInbound(
+  db: RedisStore,
+  delivery: Pick<InboundStreamDelivery, "streamId" | "job">,
+  consumer: string,
+  group = INBOUND_CONSUMER_GROUP,
+): Promise<boolean> {
+  const peer = delivery.job
+    ? inboundPeerField(delivery.job.botId, delivery.job.peerId)
+    : "";
+  const sequence = delivery.job?.peerSequence;
+  const acked = await db.redis.eval(
+    ACK_INBOUND_LUA,
+    5,
+    K.inboxStream,
+    K.inboxAttempts,
+    K.inboxErrors,
+    K.inboxPeerCompleted,
+    K.inboxPeerIssued,
+    group,
+    delivery.streamId,
+    consumer,
+    peer,
+    sequence === undefined ? "" : String(sequence),
+  );
+  return Number(acked) === 1;
+}
+
+export async function recordInboundFailure(
+  db: RedisStore,
+  streamId: string,
+  error: string,
+): Promise<void> {
+  await db.redis.hset(K.inboxErrors, streamId, error.slice(0, 1_000));
+}
+
+/**
+ * Refresh one pending entry's idle clock only while `consumer` still owns it.
+ * XPENDING + XCLAIM execute in one script, so a stale worker cannot steal an
+ * entry back from the consumer that already recovered it.
+ */
+export async function touchInbound(
+  db: RedisStore,
+  consumer: string,
+  streamId: string,
+  group = INBOUND_CONSUMER_GROUP,
+): Promise<boolean> {
+  return (
+    Number(
+      await db.redis.eval(
+        TOUCH_INBOUND_LUA,
+        1,
+        K.inboxStream,
+        group,
+        consumer,
+        streamId,
+      ),
+    ) === 1
+  );
+}
+
+/** Move a poison entry to a bounded DLQ, then ACK/delete it atomically. */
+export async function deadLetterInbound(
+  db: RedisStore,
+  delivery: InboundStreamDelivery,
+  error: string,
+  maxLen = 5_000,
+  group = INBOUND_CONSUMER_GROUP,
+): Promise<boolean> {
+  const acked = await db.redis.eval(
+    DEAD_LETTER_INBOUND_LUA,
+    6,
+    K.inboxStream,
+    K.inboxDeadLetter,
+    K.inboxAttempts,
+    K.inboxErrors,
+    K.inboxPeerCompleted,
+    K.inboxPeerIssued,
+    group,
+    delivery.streamId,
+    delivery.raw,
+    error.slice(0, 1_000),
+    String(delivery.deliveries),
+    String(Math.max(1, maxLen)),
+    nowIso(),
+    delivery.job
+      ? inboundPeerField(delivery.job.botId, delivery.job.peerId)
+      : "",
+    delivery.job?.peerSequence === undefined
+      ? ""
+      : String(delivery.job.peerSequence),
+  );
+  return Number(acked) === 1;
+}
+
+function streamFields(fields: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!Array.isArray(fields)) return out;
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    out[String(fields[i])] = String(fields[i + 1]);
+  }
+  return out;
+}
+
+/** Newest-first DLQ page. Pass the previous nextCursor to continue. */
+export async function listInboundDeadLetters(
+  db: RedisStore,
+  opts: { limit?: number; cursor?: string } = {},
+): Promise<{ items: InboundDeadLetter[]; nextCursor: string | null }> {
+  const limit = Math.min(200, Math.max(1, opts.limit ?? 50));
+  const end = opts.cursor ? `(${opts.cursor}` : "+";
+  const rows = await db.redis.xrevrange(
+    K.inboxDeadLetter,
+    end,
+    "-",
+    "COUNT",
+    limit,
+  );
+  const items = rows.map(([id, rawFields]) => {
+    const fields = streamFields(rawFields);
+    let job: InboundJob | null = null;
+    try {
+      job = JSON.parse(fields.job ?? "") as InboundJob;
+    } catch {
+      /* surface a null job so the admin can delete the corrupt entry */
+    }
+    return {
+      id,
+      sourceId: fields.sourceId ?? "",
+      job,
+      error: fields.error ?? "",
+      deliveries: Math.max(0, Number(fields.deliveries) || 0),
+      failedAt: fields.failedAt ?? "",
+    };
+  });
+  return {
+    items,
+    nextCursor: rows.length === limit ? rows.at(-1)?.[0] ?? null : null,
+  };
+}
+
+/** Atomically append the original job with a fresh peer sequence and remove DLQ. */
+export async function replayInboundDeadLetter(
+  db: RedisStore,
+  deadLetterId: string,
+  maxLen = 50_000,
+): Promise<ReplayInboundDeadLetterResult> {
+  const response = await db.redis.eval(
+    REPLAY_DEAD_LETTER_LUA,
+    3,
+    K.inboxDeadLetter,
+    K.inboxStream,
+    K.inboxPeerIssued,
+    deadLetterId,
+    String(Math.max(1, maxLen)),
+  );
+  const parts = Array.isArray(response) ? response.map(String) : [];
+  if (parts[0] === "ok" && parts[1]) {
+    return { ok: true, streamId: parts[1] };
+  }
+  const reason = parts[0];
+  return {
+    ok: false,
+    reason:
+      reason === "full" || reason === "invalid" ? reason : "not_found",
+  };
+}
+
+export async function deleteInboundDeadLetters(
+  db: RedisStore,
+  ids?: string[],
+): Promise<number> {
+  const unique = [...new Set((ids ?? []).map((id) => id.trim()).filter(Boolean))];
+  if (ids && unique.length === 0) return 0;
+  if (!ids) {
+    return Number(
+      await db.redis.eval(PURGE_DEAD_LETTERS_LUA, 1, K.inboxDeadLetter),
+    );
+  }
+  return db.redis.xdel(K.inboxDeadLetter, ...unique);
+}
+
+/**
+ * Mark every Pending entry owned by one shutting-down consumer old enough for
+ * immediate XAUTOCLAIM. Ownership stays unchanged until a healthy node claims.
+ */
+export async function releaseInboundConsumer(
+  db: RedisStore,
+  consumer: string,
+  reclaimIdleMs: number,
+  group = INBOUND_CONSUMER_GROUP,
+): Promise<number> {
+  let pending: unknown;
+  try {
+    pending = await db.redis.call(
+      "XPENDING",
+      K.inboxStream,
+      group,
+      "-",
+      "+",
+      10_000,
+      consumer,
+    );
+  } catch (err) {
+    if (String(err).includes("NOGROUP")) return 0;
+    throw err;
+  }
+  const ids = Array.isArray(pending)
+    ? pending
+        .map((entry) => (Array.isArray(entry) ? String(entry[0] ?? "") : ""))
+        .filter(Boolean)
+    : [];
+  if (ids.length === 0) return 0;
+  const claimed = await db.redis.call(
+    "XCLAIM",
+    K.inboxStream,
+    group,
+    consumer,
+    0,
+    ...ids,
+    "IDLE",
+    Math.max(1, reclaimIdleMs),
+    "JUSTID",
+  );
+  return Array.isArray(claimed) ? claimed.length : 0;
+}
+
+/** Remove idle consumer records only after their PEL has been fully drained. */
+export async function gcInboundConsumers(
+  db: RedisStore,
+  keepConsumer: string,
+  minIdleMs: number,
+  group = INBOUND_CONSUMER_GROUP,
+): Promise<string[]> {
+  let response: unknown;
+  try {
+    response = await db.redis.call(
+      "XINFO",
+      "CONSUMERS",
+      K.inboxStream,
+      group,
+    );
+  } catch (err) {
+    if (String(err).includes("NOGROUP")) return [];
+    throw err;
+  }
+  if (!Array.isArray(response)) return [];
+  const removed: string[] = [];
+  for (const raw of response) {
+    const fields = streamFields(raw);
+    const name = fields.name ?? "";
+    if (
+      !name ||
+      name === keepConsumer ||
+      Number(fields.pending) !== 0 ||
+      Number(fields.idle) < Math.max(1, minIdleMs)
+    ) {
+      continue;
+    }
+    const dropped = await db.redis.call(
+      "XGROUP",
+      "DELCONSUMER",
+      K.inboxStream,
+      group,
+      name,
+    );
+    if (Number(dropped) === 0) removed.push(name);
+  }
+  return removed;
+}
+
+/** Atomically drain a bounded batch from the old LIST into the Stream. */
+export async function migrateLegacyInbound(
+  db: RedisStore,
+  maxLen = 50_000,
+  batch = 500,
+): Promise<number> {
+  return Number(
+    await db.redis.eval(
+      MIGRATE_LEGACY_INBOX_LUA,
+      3,
+      K.inbox,
+      K.inboxStream,
+      K.inboxPeerIssued,
+      String(Math.max(1, batch)),
+      String(Math.max(1, maxLen)),
+    ),
+  );
+}
+
+/** Outstanding entries include both unclaimed and pending work. */
+export async function inboxDepth(db: RedisStore): Promise<number> {
+  return db.redis.xlen(K.inboxStream);
+}
+
+export async function inboundPeerCompleted(
+  db: RedisStore,
+  botId: string,
+  peerId: string,
+): Promise<number> {
+  return Math.max(
+    0,
+    Number(
+      await db.redis.hget(K.inboxPeerCompleted, inboundPeerField(botId, peerId)),
+    ) || 0,
+  );
+}
+
+/** Compatibility shim: requeue is now a fresh durable Stream entry. */
 export async function requeueInbound(
   db: RedisStore,
   job: InboundJob,
 ): Promise<void> {
-  await db.redis.lpush(K.inbox, JSON.stringify(job));
-}
-
-export async function inboxDepth(db: RedisStore): Promise<number> {
-  return db.redis.llen(K.inbox);
+  const queued = await enqueueInbound(db, job, Number.MAX_SAFE_INTEGER);
+  if (!queued) throw new Error("failed to requeue inbound job");
 }

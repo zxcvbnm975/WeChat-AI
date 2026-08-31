@@ -10,10 +10,11 @@
 - **LINUX DO OAuth** 应用
 - LLM API Key（OpenAI 兼容）
 
-### 1.2 `.env` 必填
+### 1.2 `.env` 必填与默认值
 
 ```env
 REDIS_URL=rediss://default:密码@xxxx.upstash.io:6379
+# 平台 LLM 可先写在这里，也可首次登录后由超管在后台填写
 LLM_API_KEY=...
 LLM_BASE_URL=...
 LLM_MODEL=...
@@ -29,11 +30,16 @@ PUBLIC_BASE_URL=http://127.0.0.1:8787
 
 LINUX DO 应用回调地址必须与 `LINUXDO_REDIRECT_URI` **完全一致**。
 
+`.env` 是默认值。平台 `LLM_*` 与 `PUBLIC_BASE_URL` 也可在 `/admin` →
+**设置** → **平台与站点** 中由超管覆盖；保存后必须重启每个 API 进程/容器。
+后台「重启 Worker」不等于重启 API。修改主域名还要同步处理 DNS、TLS、反代、
+`LINUXDO_REDIRECT_URI` 与 OAuth 应用回调白名单。
+
 ### 1.4 多节点运维要点
 
 | 项 | 说明 |
 |----|------|
-| 共享 | 所有节点同一 `REDIS_URL`、`PUBLIC_BASE_URL`（主域名）、OAuth 回调 |
+| 共享 | 所有节点同一 `REDIS_URL`；平台 LLM/主域名覆盖由 Redis 共享；OAuth 回调仍需各节点 env 一致 |
 | 每机 | 唯一 `WORKER_ID`；可选 `NODE_LABEL` / `NODE_REGION` |
 | 入口 | 主域名 → `cloudflare-worker` 的 `ORIGINS`（源站 IP:端口） |
 | 后台 | `/admin` → **节点**：进程心跳与 bot 租约；**不显示**源站 URL |
@@ -41,10 +47,15 @@ LINUX DO 应用回调地址必须与 `LINUXDO_REDIRECT_URI` **完全一致**。
 | 探活 | LB 用 `/health/ready`；Docker 可用 `/health` |
 | 下线 | 从 Worker `ORIGINS` 移除并 deploy；停容器后租约 TTL 过期自动转移 |
 | 扩容 | 新机起容器 + 更新 `ORIGINS`；bot 由租约自动分片 |
-| 日常代码热修 | `pnpm release:pack` 或 `pnpm docker:build` → `/admin` 上传通道包 → 节点「更新」 |
+| 日常代码热修 | Ed25519 签名 pack → `/admin` 上传通道包 → 金丝雀/分批发布 → 失败自动回滚（见 `docs/ota-rollout.md`） |
 | 基础镜像变更 | 仍需各机 `docker build` / 拉新镜像 |
 
-进程内 HTTP 限流为单机计数；生产建议在 Cloudflare 对 `/api/v1/auth/*` 做 Rate Limiting。
+应用层限流使用 Redis Lua 原子滑动窗口，所有 API/Worker 节点共享计数；密码登录与注册会
+同时检查 IP 和用户名，避免切换源站绕过。Cloudflare 对 `/api/v1/auth/*` 的边缘限流仍建议
+保留，作为 Redis 之前的 DDoS/连接层防线。详见 `docs/rate-limiting.md`。
+
+Worker 租约带每次进程启动随机生成的实例令牌；固定 `WORKER_ID` 只用于节点身份和运维配置，
+不会让旧进程获得新进程租约的续约/释放权限。正常滚动重启无需手工清理 lease key。
 
 ### 1.3 启动
 
@@ -220,7 +231,7 @@ pnpm dev
 |----------|------|
 | `TOOLS_BASE_URL` | 工具服务根地址（HF Space / 自托管容器） |
 | `TOOLS_API_KEY` | 与工具服务共享的调用密钥 |
-| `LLM_PROVIDER_SECRET` | 加密用户保存的自定义 API Key（必填，否则无法添加连接） |
+| `LLM_PROVIDER_SECRET` | 加密用户自定义 API Key 与后台保存的平台密钥；所有 API 节点必须一致 |
 | `WEB_SEARCH_ENABLED` | 全局搜索开关；人设还需自行开启 |
 
 用户路径：`/app` → **我的模型** 添加连接 → 人设编辑器里选择该连接 / 勾选联网搜索。
@@ -253,8 +264,20 @@ pnpm dev
 API 与 iLink Worker **同进程**（单镜像 / 单容器）。
 
 - 收消息：`getUpdates` 长轮询（每 bot 一路，有 `MAX_BOTS_PER_WORKER` 上限）
-- 回消息：进程内 inbox 队列 + `REPLY_CONCURRENCY` 并发，避免 LLM 堵住轮询
+- 回消息：共享 Redis Streams 持久队列 + `REPLY_CONCURRENCY` 并发；成功后 ACK，崩溃后自动重领
 - 日志出现 `at capacity`：提高 `MAX_BOTS_PER_WORKER`，或同镜像多副本分片
+
+队列关键指标可从后台 `workerStats` 查看：`inboxDepth` 是全舰队共享的未完成数，
+`inboxDeadLetterDepth` 是死信数。积压时先查 LLM/iLink 延迟，再调
+`REPLY_CONCURRENCY`；不要只提高 `INBOX_MAX_LEN` 掩盖持续堆积。死信保存在
+`wa:inbox:dead`，每条含原始 job、最后错误、投递次数和失败时间。处理语义为
+at-least-once：极端情况下若微信发送成功而进程在 ACK 前退出，可能重复回复。
+
+后台「系统 → 消息死信」可查看错误、选择重放或删除。重放前必须先修复上游故障；
+重放会产生一次新的 AI 回复。正常 SIGTERM/OTA 会等待
+`INBOX_SHUTDOWN_GRACE_SEC`，然后把本节点未完成 Pending 立即交给其他节点。
+空闲且无 Pending 的旧 Consumer 记录每 5 分钟自动清理；同一会话最后一条任务
+ACK/死信后，其 issued/completed 序号字段也会原子删除。
 
 ## 5. 故障
 
@@ -265,10 +288,14 @@ API 与 iLink Worker **同进程**（单镜像 / 单容器）。
 | OAuth userinfo 失败 | 确认 scope `openid profile`（已默认） |
 | 无管理员 | 清空 Redis 用户或设置 `LINUXDO_ADMIN_IDS` 后重登 |
 | 微信 session expired | 在用户中心删除机器人后重新扫码 |
-| 无 AI 回复 | 检查 LLM_API_KEY、用户是否批准 |
+| 无 AI 回复 | 检查「设置 → 平台与站点」或 `.env` 的 LLM 配置、确认已重启所有 API 节点，并检查用户是否批准 |
 | `at capacity` / 部分 bot 不 poll | 调高 `MAX_BOTS_PER_WORKER` |
+| `inboxDepth` 持续增长 | 检查 LLM/iLink 超时与限流；按容量提高 `REPLY_CONCURRENCY` |
+| `inboxDeadLetterDepth` 增长 | 查看 `wa:inbox:dead` 的 `error`；修复后再人工重放，不要直接清空 |
 | 自定义模型报 TOOLS_BASE_URL required | 部署工具服务并配置 `TOOLS_BASE_URL` / `TOOLS_API_KEY` |
 | 添加模型连接 503 | 未设置 `LLM_PROVIDER_SECRET` |
+| 后台保存平台密钥 503 | 未设置/过短的 `LLM_PROVIDER_SECRET`，或当前主密钥无法解开旧密文 |
+| 平台模型地址提示不安全 | 默认仅允许 HTTPS 公网地址；私有部署由运维设置 `LLM_ALLOW_PRIVATE_NETWORK=true`，HTTP 还需 `LLM_ALLOW_INSECURE_HTTP=true` |
 | chatflow `http_blocked` | 目标域名不在 tools host / `CHATFLOW_HTTP_ALLOWLIST`；或命中内网段（报文里带 `private host blocked` 与原因）；或重定向跳进内网 |
 | chatflow http 节点全部 `resolves to ...` 被拦 | 本机 DNS 在劫持解析（把所有域名答成 CGNAT/`198.18` 之类占位地址）。先 `nslookup` 确认，再排查 resolver，不要直接放宽白名单 |
 | chatflow `search_disabled` | 人设未开搜索，或 `WEB_SEARCH_ENABLED` / TOOLS 未配 |

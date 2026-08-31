@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   createBindCode,
-  openDatabase,
   saveBotCredentials,
   setPrimaryBind,
   upsertBotAccount,
@@ -11,8 +10,7 @@ import {
   nowIso,
 } from "@wechat-ai/db";
 import { P2PService, isP2PCommand, parseAtUsername } from "./p2p-service.js";
-
-const redisUrl = process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
+import { testSuffix, withTestRedis } from "./test-redis.js";
 
 describe("P2P parse helpers", () => {
   it("parses whole-message @username only", () => {
@@ -31,38 +29,9 @@ describe("P2P parse helpers", () => {
 });
 
 describe("P2PService (Redis)", () => {
-  async function withDb(
-    t: { skip: (msg?: string) => void },
-    fn: (db: ReturnType<typeof openDatabase>) => Promise<void>,
-  ) {
-    let db;
-    try {
-      db = openDatabase(redisUrl);
-      await Promise.race([
-        db.ping(),
-        new Promise((_, rej) =>
-          setTimeout(() => rej(new Error("timeout")), 2500),
-        ),
-      ]);
-    } catch {
-      try {
-        await db?.close();
-      } catch {
-        /* ignore */
-      }
-      t.skip("Redis not available");
-      return;
-    }
-    try {
-      await fn(db);
-    } finally {
-      await db.close();
-    }
-  }
-
   it("bind code once + whoami + unbind", async (t) => {
-    await withDb(t, async (db) => {
-      const suffix = Date.now().toString(36);
+    await withTestRedis(t, async (db) => {
+      const suffix = testSuffix();
       const userId = `u_p2p_${suffix}`;
       const botId = `bot_p2p_${suffix}`;
       const peerId = `peer_a@im.wechat_${suffix}`;
@@ -127,8 +96,8 @@ describe("P2PService (Redis)", () => {
   });
 
   it("request → accept → relay prefix → disconnect", async (t) => {
-    await withDb(t, async (db) => {
-      const suffix = Date.now().toString(36);
+    await withTestRedis(t, async (db) => {
+      const suffix = testSuffix();
       const aliceId = `u_a_${suffix}`;
       const bobId = `u_b_${suffix}`;
       const botA = `bot_a_${suffix}`;
@@ -245,8 +214,8 @@ describe("P2PService (Redis)", () => {
   });
 
   it("rejects @ self and unreachable without context", async (t) => {
-    await withDb(t, async (db) => {
-      const suffix = Date.now().toString(36);
+    await withTestRedis(t, async (db) => {
+      const suffix = testSuffix();
       const aliceId = `u_a2_${suffix}`;
       const bobId = `u_b2_${suffix}`;
       const botA = `bot_a2_${suffix}`;

@@ -1,7 +1,7 @@
 # 验收状态
 
-**日期**：2026-07-19  
-**结论**：**系统已完成并可验收**（离线/自动化门禁 + 文档化真机清单）
+**日期**：2026-08-30
+**结论**：**源码门禁与真机清单已就绪**（隔离 Redis 自动化门禁 + 文档化真机清单）
 
 ## 已交付范围（v1）
 
@@ -25,7 +25,28 @@
 pnpm accept
 ```
 
-包含：全仓单元测试、migrate/seed、diag、关键文件存在性。
+该命令不连接微信或真实 LLM，但必须能连接一个**隔离、可丢弃的 Redis**：
+
+- 默认：`redis://127.0.0.1:6379/15`
+- 自定义：设置 `ACCEPT_REDIS_URL=redis://127.0.0.1:端口/数据库号`
+- 默认拒绝远程 Redis；只有专用远程测试库才可显式设置
+  `ACCEPT_ALLOW_REMOTE_REDIS=1`
+- 脚本不会读取普通 `REDIS_URL`，也不会执行 `FLUSHDB`
+
+门禁按顺序执行：
+
+1. 全仓 TypeScript 类型检查
+2. 全仓构建（包含 Cloudflare Worker Wrangler dry-run）
+3. Redis 连接预检与默认人设 seed
+4. 全仓 Node 测试；Redis 集成用例在门禁中不允许跳过
+5. 检查关键源码、文档及部署文件
+
+`pnpm diag` 检查真实部署配置和 Bot 凭据，属于部署后/真机验收，不放入可重复执行的
+源码门禁；对应检查继续保留在 `docs/e2e-checklist.md`。
+
+GitHub Actions 在 Pull Request、`master` Push 和手工触发时执行相同的
+`pnpm accept`，并额外构建主应用与工具网关镜像，在工具网关镜像内运行 pytest。
+所有 `uses:` 依赖固定到完整提交哈希。
 
 ## 真机项（人工）
 

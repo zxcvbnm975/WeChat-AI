@@ -109,6 +109,7 @@ describe("isQuietPath", () => {
   it("covers both health endpoints and nothing else", () => {
     assert.equal(isQuietPath("/health"), true);
     assert.equal(isQuietPath("/health/ready"), true);
+    assert.equal(isQuietPath("/metrics"), true);
     assert.equal(isQuietPath("/healthz"), false);
     assert.equal(isQuietPath("/"), false);
     assert.equal(isQuietPath("/api/v1/auth/me"), false);

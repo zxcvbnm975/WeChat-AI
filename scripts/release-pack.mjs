@@ -15,7 +15,12 @@
  *   <out>/<version>/files.json   (paths + sha + base64 for push)
  *   package.json version (unless --no-write)
  */
-import { createHash } from "node:crypto";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  sign as signBytes,
+} from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -75,12 +80,15 @@ function parseArgs(argv) {
     write: parsed.write,
     outDir: path.join(root, "dist", "release"),
     help: parsed.help,
+    signKey: (process.env.OTA_SIGNING_PRIVATE_KEY_FILE || "").trim(),
   };
 
   for (let i = 0; i < parsed.rest.length; i++) {
     const a = parsed.rest[i];
     if (a === "--out" || a === "-o") {
       out.outDir = path.resolve(parsed.rest[++i]);
+    } else if (a === "--sign-key") {
+      out.signKey = String(parsed.rest[++i] || "").trim();
     } else {
       console.error("unknown argument:", a);
       process.exit(1);
@@ -96,6 +104,7 @@ function parseArgs(argv) {
   --version X         set exact version (implies no auto-bump)
   --no-write          do not write package.json (pack only)
   --out dir           output root (default dist/release)
+  --sign-key file     Ed25519 private PEM (or OTA_SIGNING_PRIVATE_KEY_FILE)
 `);
     process.exit(0);
   }
@@ -107,8 +116,44 @@ function sha256(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 
+function releaseSignaturePayload(release) {
+  const fileLines = [...release.files]
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .map((f) => `${f.path}\0${f.sha256.toLowerCase()}\0${Math.floor(f.size)}`)
+    .join("\n");
+  return Buffer.from(
+    [
+      "wechat-ai-ota-release-v1",
+      release.version,
+      release.packSha256.toLowerCase(),
+      String(release.fileCount),
+      String(release.totalBytes),
+      release.requiresInstall ? "1" : "0",
+      fileLines,
+    ].join("\n"),
+    "utf8",
+  );
+}
+
+function signManifest(manifest, keyFile) {
+  if (!keyFile) return null;
+  const abs = path.isAbsolute(keyFile) ? keyFile : path.resolve(root, keyFile);
+  const privateKey = createPrivateKey(fs.readFileSync(abs, "utf8"));
+  if (privateKey.asymmetricKeyType !== "ed25519") {
+    throw new Error("OTA signing key must be an Ed25519 private key");
+  }
+  const publicKey = createPublicKey(privateKey);
+  const der = publicKey.export({ type: "spki", format: "der" });
+  return {
+    algorithm: "ed25519",
+    keyId: sha256(der).slice(0, 24),
+    value: signBytes(null, releaseSignaturePayload(manifest), privateKey).toString("base64"),
+  };
+}
+
 function isDenied(relPosix) {
   const lower = relPosix.toLowerCase();
+  if (lower === "scripts/ota-launcher.mjs") return true;
   const base = lower.split("/").pop() || "";
   if (base.startsWith(".env")) return true;
   if (base === ".ds_store") return true;
@@ -215,6 +260,12 @@ function main() {
     packSha256,
     fileCount: files.length,
   };
+  try {
+    manifest.signature = signManifest(manifest, args.signKey);
+  } catch (e) {
+    console.error(`Signing failed: ${String(e?.message || e)}`);
+    process.exit(1);
+  }
 
   const outDir = path.join(args.outDir, version);
   fs.mkdirSync(outDir, { recursive: true });
@@ -226,6 +277,7 @@ function main() {
     path.join(outDir, "files.json"),
     JSON.stringify({
       version,
+      signature: manifest.signature,
       files: files.map((f) => ({
         path: f.path,
         sha256: f.sha256,
@@ -238,6 +290,11 @@ function main() {
   console.log(`Packed ${files.length} files (${totalBytes} bytes) → ${outDir}`);
   console.log(`version=${version} packSha256=${packSha256.slice(0, 12)}…`);
   console.log(`requiresInstall=${requiresInstall}`);
+  console.log(
+    manifest.signature
+      ? `signature=ed25519 keyId=${manifest.signature.keyId}`
+      : "signature=unsigned (use --sign-key for production)",
+  );
   console.log(
     `Next: /admin → 部署节点 → 上传通道包 → 选择 ${path.join(outDir, "files.json")}`,
   );

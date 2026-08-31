@@ -7,7 +7,7 @@
 | Docker + Compose | 本机或服务器已安装 |
 | Upstash Redis | `.env` 中 `REDIS_URL=rediss://...` |
 | LINUX DO OAuth | Client ID/Secret + **公网回调地址** |
-| 平台 LLM（主站直连） | `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` |
+| 平台 LLM（主站直连） | `.env` 中的 `LLM_*` 默认值，或超管后台「设置 → 平台与站点」覆盖 |
 | 工具网关（用户自定义 API + 搜索） | `TOOLS_BASE_URL` / `TOOLS_API_KEY`；镜像见 `huggingface/wechat-ai-tools` |
 
 
@@ -20,7 +20,8 @@ cd /path/to/WeChat-AI
 # 生产务必修改：
 #   PUBLIC_BASE_URL=https://你的域名
 #   LINUXDO_REDIRECT_URI=https://你的域名/api/v1/auth/callback
-#   REDIS_URL / LLM_* / LINUXDO_CLIENT_*
+#   REDIS_URL / LINUXDO_CLIENT_*
+# 平台 LLM 可先写 LLM_*，也可启动后由超管后台填写，再重启所有 API 容器
 # 用户自定义 API + 搜索：TOOLS_BASE_URL / TOOLS_API_KEY
 #   docker compose --profile tools up -d --build
 #   TOOLS_BASE_URL=http://wechat-ai-tools:7860
@@ -99,26 +100,26 @@ pnpm docker:build -- --no-channel             # 只升版构建，不 pack
 
 ## OTA 增量更新（多节点日常热修）
 
-业务源码小改可不必每台 `docker build`：本地 pack → 管理后台上传通道包 → 对落后节点点「更新」。
+业务源码小改可不必每台 `docker build`：本地签名 pack → 管理后台上传通道包 → 启动灰度发布。
 
 ```bash
 # 构建顺带打通道包
 pnpm docker:build -- -- docker build -t your-dockerhub-user/wechat-ai:latest .
-# 或仅 pack：
-pnpm release:pack
+# 或仅 pack（生产推荐签名）：
+node scripts/release-pack.mjs --sign-key ./wechat-ai-ota-private.pem
 
 # 浏览器 /admin → 部署节点 →「上传通道包」选 dist/release/<ver>/files.json
-# →「更新全部落后」
+# →「启动灰度发布」
 ```
 
 | 项 | 说明 |
 |----|------|
 | 差量 | 按文件 sha256 比对，只下发变更文件 |
-| 重启 | 节点 `process.exit(0)`，依赖 `restart: unless-stopped` 拉起**同一容器**（可写层保留补丁） |
+| 重启 | 节点退出后由 `restart: unless-stopped` 拉起同一容器；不可变 launcher 在启动失败/超时后恢复本地备份 |
 | 版本 | 心跳 `version`：`.wa-version`（OTA 写入）→ `APP_VERSION` → 根 `package.json` |
 | 仍需镜像 | Node 基础镜像、系统包、Dockerfile、`OTA_ALLOW_INSTALL=false` 时的依赖大变 |
 
-环境变量：`OTA_ENABLED`（默认 true）、`OTA_ALLOW_INSTALL`、`APP_VERSION`（无 OTA 戳时可选）、`OTA_STAGING_DIR`。  
+环境变量：`OTA_ENABLED`、`OTA_ALLOW_INSTALL`、`OTA_STAGING_DIR`；生产还应设置 `OTA_REQUIRE_SIGNATURE=true` 和 `OTA_SIGNING_PUBLIC_KEY_FILE`。灰度批次与双层回滚详见 [`docs/ota-rollout.md`](./ota-rollout.md)。
 **注意：** OTA 只改文件、不改环境变量；版本靠 `/app/.wa-version` 上报，无需、也不应靠 `APP_VERSION` 跟版。  
 `docker compose up --build` / 重建容器会丢掉仅靠 OTA 写入的补丁；长期仍以镜像为 source of truth。
 
@@ -172,10 +173,27 @@ server {
 |----------|------|------|
 | `MAX_BOTS_PER_WORKER` | `500` | 本进程最多同时 long-poll 的 bot 数 |
 | `REPLY_CONCURRENCY` | `16` | 同时进行的 LLM/发送任务数 |
+| `INBOX_MAX_LEN` | `20000` | 共享 Redis Stream 未完成消息上限 |
+| `INBOX_CLAIM_IDLE_SEC` | `600` | Worker 失联后重领消息的等待时间 |
+| `INBOX_MAX_DELIVERIES` | `5` | 最大投递次数，超出进入死信 |
+| `INBOX_SHUTDOWN_GRACE_SEC` | `20` | SIGTERM/OTA 停机任务排空宽限 |
 | `LEASE_TTL_SEC` | `45` | 租约 TTL（同镜像多副本时防重复 poll） |
+| `RATE_LIMIT_ENABLED` | `true` | Redis Lua 全节点共享限流总开关 |
+| `RATE_LIMIT_KEY_SECRET` | 自动回退 | 限流身份 HMAC 密钥；生产应显式配置且所有节点一致 |
+| `ORIGIN_PROXY_SECRET` | 空 | 与 Cloudflare Worker 同值，认证真实客户端 IP |
 
 机器人很多时优先调高 `MAX_BOTS_PER_WORKER` 与系统 `ulimit -n`（注意内存与出站连接数）。  
 默认 **单副本一体部署** 即可；同镜像多副本已支持（Redis 租约分片 poll）。
+
+回复任务使用 Redis Streams 消费组：入队后只有成功处理才 ACK；进程崩溃留下的
+pending 消息会被在线节点重新认领，超过重试预算移入 `wa:inbox:dead`。同一
+bot/peer 的消息带 Redis 原子序号，即使相邻消息被不同节点领取也按序处理。
+媒体 CDN 坐标（含 AES key）只以密文写入 Stream。旧版 `wa:inbox` LIST 会在
+启动时按容量原子迁移，升级无需手工搬数据。
+
+`docker-compose.yml` 的 `stop_grace_period` 为 30 秒。Worker 在其中先停止领取、
+等待最多 20 秒；剩余 Pending 会被标成可立即认领，再退出。不要把
+`INBOX_SHUTDOWN_GRACE_SEC` 配得大于容器/编排平台给 SIGTERM 的宽限时间。
 
 ## 多节点同构部署（10+ 台）
 
@@ -220,6 +238,9 @@ NODE_REGION=cn-east        # 可选
 ### 租约自动再平衡（rebalance）
 
 多节点默认 **开启**：租约偏多的进程会周期性 **主动释放** 多余 lease（不 pause bot），空闲节点下一轮 `claim` 捡走，使各节点 bot 数接近均分。
+
+租约使用 `WORKER_ID + 进程实例令牌` 作为所有权。认领、续约和释放由 Redis Lua 原子完成；
+固定 ID 的旧容器即使延迟执行清理，也不能误删新容器已经接管的租约。
 
 | 环境变量 | 默认 | 说明 |
 |----------|------|------|

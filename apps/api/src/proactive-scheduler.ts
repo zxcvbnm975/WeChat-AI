@@ -220,13 +220,13 @@ export class ProactiveScheduler {
             continue;
           }
 
-          const locked = await tryAcquireProactiveLock(
+          const lockToken = await tryAcquireProactiveLock(
             this.opts.db,
             botId,
             peerId,
             this.opts.lockTtlSec,
           );
-          if (!locked) {
+          if (!lockToken) {
             this.opts.log?.(
               `[proactive] bot=${botId} peer=${peerId} action=lock_miss`,
             );
@@ -335,9 +335,12 @@ export class ProactiveScheduler {
               }`,
             );
           } finally {
-            await releaseProactiveLock(this.opts.db, botId, peerId).catch(
-              () => undefined,
-            );
+            await releaseProactiveLock(
+              this.opts.db,
+              botId,
+              peerId,
+              lockToken,
+            ).catch(() => undefined);
           }
         }
       }

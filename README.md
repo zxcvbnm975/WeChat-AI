@@ -52,7 +52,8 @@ Browser ──► main domain CF Worker LB ──► Node-1…N (same image, sha
 ```bash
 pnpm install
 cp .env.example .env
-# 必填 Required: REDIS_URL（Upstash 用 rediss://）、LLM_API_KEY（平台）、LINUXDO_* 、LINUXDO_ADMIN_IDS
+# 必填 Required: REDIS_URL（Upstash 用 rediss://）、LINUXDO_*、LINUXDO_ADMIN_IDS
+# 平台 LLM 可先写 LLM_*，也可登录后由超管在「设置 → 平台与站点」填写并重启服务
 # 用户自定义 LLM / 联网搜索：部署 huggingface/wechat-ai-tools，配置 TOOLS_BASE_URL + TOOLS_API_KEY
 
 pnpm db:seed
@@ -98,6 +99,8 @@ Each server runs the **same image**, shares one Upstash Redis; users only visit 
 | [docs/chatflow.md](docs/chatflow.md) | Chatflow 编排 |
 | [docs/admin-api.md](docs/admin-api.md) | 管理 API |
 | [docs/runbook.md](docs/runbook.md) | 运维手册 Ops runbook |
+| [docs/observability.md](docs/observability.md) | 健康检查、Prometheus、OpenTelemetry 与告警 |
+| [docs/rate-limiting.md](docs/rate-limiting.md) | Redis 多节点分布式限流与降级策略 |
 | [docs/e2e-checklist.md](docs/e2e-checklist.md) | 真机验收清单 E2E checklist |
 
 ## 仓库结构 Repository Structure
@@ -117,8 +120,18 @@ scripts/           # 构建 / 打包 / 验收脚本 build / pack / accept script
 ## 验收 Acceptance
 
 ```bash
-pnpm accept          # 离线自动化门禁 offline automated gate
+pnpm accept
 ```
+
+该门禁不连接微信或真实 LLM，但需要一个**隔离、可丢弃的 Redis**。默认使用
+`redis://127.0.0.1:6379/15`；也可以通过 `ACCEPT_REDIS_URL` 指定专用测试库。
+它不会读取普通 `REDIS_URL`，避免误写 `.env` 中的生产 Redis。GitHub CI 会自动
+提供临时 Redis，并执行同一个 `pnpm accept` 命令。
+
+The gate does not contact WeChat or a real LLM, but it requires an isolated,
+disposable Redis database. It defaults to `redis://127.0.0.1:6379/15`; override
+it with `ACCEPT_REDIS_URL`. The regular `REDIS_URL` is deliberately ignored so
+acceptance data cannot accidentally reach the production database.
 
 真机清单 / Real-device checklist：`docs/e2e-checklist.md` · 状态 / Status：`docs/ACCEPTANCE.md`
 

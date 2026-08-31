@@ -32,6 +32,7 @@ describe("ota-paths", () => {
     assert.equal(isAllowedOtaPath("packages/db/README.md"), false);
     assert.equal(isAllowedOtaPath("Dockerfile"), false);
     assert.equal(isAllowedOtaPath("cloudflare-worker/src/index.ts"), false);
+    assert.equal(isAllowedOtaPath("scripts/ota-launcher.mjs"), false);
   });
 
   it("detects install triggers", () => {

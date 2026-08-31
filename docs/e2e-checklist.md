@@ -1,13 +1,13 @@
 # E2E 验收清单
 
-环境：已配置 `.env`、完成 `db:migrate` + `db:seed`、至少一个 Bot 登录、LLM 可用。
+环境：已配置 `.env`、完成 `db:seed`、至少一个 Bot 登录、LLM 可用。
 
 ## A. 安装与诊断
 
 - [ ] `pnpm install` 成功
-- [ ] `pnpm db:migrate` / `pnpm db:seed` 成功
+- [ ] 使用隔离测试 Redis 执行 `pnpm accept` 并通过
+- [ ] 对实际部署 Redis 执行 `pnpm db:seed` 成功
 - [ ] `pnpm diag` 在配置正确时 PASS（弱 token / 无 bot 仅警告）
-- [ ] `pnpm test` 全部通过
 
 ## B. Admin
 
@@ -39,6 +39,10 @@
 - [ ] 两个 Bot 的 peer 互不混淆
 
 ## F. 限流与体验
+
+- [ ] 两个 API 节点共用 Redis：在节点 A 用满密码登录额度后，节点 B 同一 IP/用户名也返回 429
+- [ ] 429 响应包含 `RateLimit-*` 与 `Retry-After`，Redis 恢复后窗口可继续正常使用
+- [ ] Redis 故障时登录/试聊返回 503；公共表情 CDN 仍可通过本地限流读取
 
 - [ ] 同一用户短时间连发超限，收到「发得太快」提示
 - [ ] typing 调用失败不影响正常回复（best-effort）

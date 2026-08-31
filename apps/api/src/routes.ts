@@ -141,12 +141,14 @@ import {
   publishRelease,
   setCurrentRelease,
   buildReleaseMeta,
+  assertReleaseSignature,
   putBlobChunks,
   blobExists,
   enqueueWorkerUpdate,
   getWorkerUpdateStatus,
   getWorkerUpdateStatuses,
   releaseSummary,
+  otaRolloutSummary,
   sha256Buffer,
   type BroadcastScope,
   type BroadcastTarget,
@@ -155,6 +157,7 @@ import {
   type Sticker,
   type User,
   type ReleaseFileEntry,
+  type ReleaseSignature,
   personaHeatScore,
   createLlmProvider,
   updateLlmProvider,
@@ -163,6 +166,9 @@ import {
   getLlmProvider,
   toPublicProvider,
   getPublishedGraph,
+  listInboundDeadLetters,
+  replayInboundDeadLetter,
+  deleteInboundDeadLetters,
 } from "@wechat-ai/db";
 import {
   mergeBotProactiveConfig,
@@ -173,10 +179,9 @@ import {
   ChatflowError,
   type ChatService,
 } from "@wechat-ai/core";
-import { probeToolsHealth } from "@wechat-ai/llm";
 import type { BotWorkerManager } from "./worker.js";
 import type { BotLoginSessionManager } from "./bot-login-sessions.js";
-import type { AppConfig } from "./config.js";
+import { isCorsOriginAllowed, type AppConfig } from "./config.js";
 import {
   buildAuthorizeUrl,
   exchangeCode,
@@ -205,9 +210,24 @@ import {
   setPublicCache,
 } from "./cache-headers.js";
 import { qrSvg } from "./qrcode.js";
-import { RateLimiter } from "./rate-limit.js";
-import { RuntimeSettingsUnavailableError } from "./runtime-config.js";
-
+import {
+  DistributedRateLimiter,
+  resolveRateLimitClientIp,
+  type DistributedRateLimitDecision,
+  type RateLimitFailureMode,
+} from "./rate-limit.js";
+import {
+  InvalidRuntimeSettingError,
+  RuntimeSettingsBusyError,
+  RuntimeSettingsSecretError,
+  RuntimeSettingsUnavailableError,
+  RuntimeSettingsRevisionNotFoundError,
+} from "./runtime-config.js";
+import type { Observability } from "./observability.js";
+import {
+  OtaRolloutBusyError,
+  type OtaRolloutManager,
+} from "./ota-rollout.js";
 
 export interface RouteContext {
   db: Db;
@@ -220,6 +240,9 @@ export interface RouteContext {
   activityBus?: import("./activity-stream.js").ActivityBus | null;
   /** Redis-backed runtime config overrides (env supplies the defaults) */
   settings?: import("./runtime-config.js").RuntimeConfigManager | null;
+  observability: Observability;
+  rateLimiter: DistributedRateLimiter;
+  otaRollout: OtaRolloutManager;
 }
 
 function personaPublicDto(
@@ -321,14 +344,33 @@ async function requireUser(
   return user;
 }
 
-function clientIp(req: FastifyRequest): string {
-  return (
-    (req.headers["cf-connecting-ip"] as string | undefined) ||
-    (req.headers["x-forwarded-for"] as string | undefined)?.split(",")[0]
-      ?.trim() ||
-    req.ip ||
-    "unknown"
+function clientIp(req: FastifyRequest, cfg: AppConfig): string {
+  return resolveRateLimitClientIp({
+    cfConnectingIp: req.headers["cf-connecting-ip"] as string | undefined,
+    proxySecretHeader: req.headers["x-wechat-ai-proxy-secret"] as
+      | string
+      | undefined,
+    socketIp: req.ip,
+    expectedProxySecret: cfg.originProxySecret,
+  });
+}
+
+function rateLimitHeaders(
+  reply: FastifyReply,
+  decision: DistributedRateLimitDecision,
+): void {
+  reply.header("RateLimit-Limit", String(decision.limit));
+  reply.header("RateLimit-Remaining", String(decision.remaining));
+  reply.header(
+    "RateLimit-Reset",
+    String(Math.max(1, Math.ceil(decision.resetAfterMs / 1000))),
   );
+  if (!decision.allowed) {
+    reply.header(
+      "Retry-After",
+      String(Math.max(1, Math.ceil(decision.retryAfterMs / 1000))),
+    );
+  }
 }
 
 function inviteDefaultsFromCfg(cfg: AppConfig) {
@@ -478,13 +520,45 @@ export async function registerRoutes(
   app: FastifyInstance,
   ctx: RouteContext,
 ): Promise<void> {
+  async function enforceRateLimit(
+    reply: FastifyReply,
+    scope: string,
+    subjects: string[],
+    limit: number,
+    failureMode: RateLimitFailureMode = "closed",
+  ): Promise<boolean> {
+    if (!ctx.cfg.rateLimitEnabled) return true;
+    const decision = await ctx.rateLimiter.take({
+      scope,
+      subjects,
+      limit,
+      windowMs: 60_000,
+      failureMode,
+    });
+    rateLimitHeaders(reply, decision);
+    if (decision.allowed) return true;
+    if (decision.source === "unavailable") {
+      reply.code(503).send({
+        error: "rate_limit_unavailable",
+        message: "请求保护服务暂时不可用，请稍后重试",
+      });
+      return false;
+    }
+    reply.code(429).send({
+      error: "rate_limited",
+      message: "请求过于频繁，请稍后重试",
+      retryAfterSec: Math.max(1, Math.ceil(decision.retryAfterMs / 1000)),
+    });
+    return false;
+  }
+
   // CORS only on /api/v1 — never on HTML shells (keeps CF cache clean)
   app.addHook("onRequest", async (req, reply) => {
     const path = req.url.split("?")[0] || "";
     if (!path.startsWith("/api/v1")) return;
 
     const origin = req.headers.origin;
-    if (origin && ctx.cfg.corsOrigins.has(origin)) {
+    if (origin && isCorsOriginAllowed(ctx.cfg, origin)) {
       reply.header("Access-Control-Allow-Origin", origin);
       reply.header("Access-Control-Allow-Credentials", "true");
       reply.header("Vary", "Origin");
@@ -492,6 +566,10 @@ export async function registerRoutes(
     reply.header(
       "Access-Control-Allow-Headers",
       "Authorization, Content-Type",
+    );
+    reply.header(
+      "Access-Control-Expose-Headers",
+      "RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After",
     );
     reply.header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
     if (req.method === "OPTIONS") {
@@ -511,84 +589,73 @@ export async function registerRoutes(
 
   app.get("/health", async (_req, reply) => {
     reply.header("Cache-Control", CC_NO_STORE);
-    return { ok: true, service: "wechat-ai" };
+    return {
+      ok: true,
+      service: "wechat-ai",
+      version: ctx.cfg.appVersion,
+      uptimeSec: Math.floor(process.uptime()),
+    };
   });
 
-  /** Cache tools /health so readiness probes stay cheap (TTL 15s). */
-  let toolsHealthCache: { at: number; ok: boolean } | null = null;
-  let toolsHealthInflight: Promise<{ ok: boolean }> | null = null;
-  const TOOLS_HEALTH_TTL_MS = 15_000;
-  const cachedToolsHealth = async (
-    baseUrl: string,
-  ): Promise<{ ok: boolean }> => {
-    const now = Date.now();
-    if (toolsHealthCache && now - toolsHealthCache.at < TOOLS_HEALTH_TTL_MS) {
-      return { ok: toolsHealthCache.ok };
-    }
-    if (toolsHealthInflight) return toolsHealthInflight;
-    toolsHealthInflight = probeToolsHealth(baseUrl, 4000)
-      .then((r) => {
-        toolsHealthCache = { at: Date.now(), ok: r.ok };
-        return { ok: r.ok };
-      })
-      .catch(() => {
-        toolsHealthCache = { at: Date.now(), ok: false };
-        return { ok: false };
-      })
-      .finally(() => {
-        toolsHealthInflight = null;
-      });
-    return toolsHealthInflight;
-  };
-
-  /** LB / CF Worker readiness: Redis + process identity (short timeout on client). */
+  /** LB / CF Worker readiness. Detailed warnings never remove healthy web traffic. */
   app.get("/health/ready", async (_req, reply) => {
     reply.header("Cache-Control", CC_NO_STORE);
-    const workerId = ctx.worker.getWorkerId();
-    // LB probes hit this constantly — run the three checks concurrently.
-    // Tools gateway is the only egress for user custom LLM + web search;
-    // cachedToolsHealth keeps probes off HF.
-    const workerRunning = ctx.worker.isRunning();
-    const [redisOk, tools] = await Promise.all([
-      ctx.db.ping().then(
-        () => true,
-        () => false,
-      ),
-      ctx.cfg.toolsBaseUrl
-        ? cachedToolsHealth(ctx.cfg.toolsBaseUrl)
-        : Promise.resolve(null),
-    ]);
-    // Required only when the deployment actually depends on tools
-    const toolsRequired =
-      Boolean(ctx.cfg.toolsBaseUrl) && ctx.cfg.webSearchEnabled;
-    const ok = redisOk && (!toolsRequired || tools?.ok === true);
+    const health = await ctx.observability.collect();
+    const redis = health.checks.find((check) => check.name === "redis");
+    const tools = health.checks.find((check) => check.name === "tools");
     const body = {
-      ok,
+      ok: health.ready,
       service: "wechat-ai",
-      redis: redisOk,
-      workerId,
-      workerRunning,
+      version: ctx.cfg.appVersion,
+      redis: redis?.status === "pass",
+      workerId: ctx.worker.getWorkerId(),
+      workerRunning: health.worker.running,
       workerEnabled: ctx.cfg.workerEnabled,
       tools: ctx.cfg.toolsBaseUrl
-        ? { configured: true, ok: tools?.ok === true, required: toolsRequired }
+        ? {
+            configured: true,
+            ok: tools?.status === "pass",
+            required: tools?.requiredForReady === true,
+          }
         : { configured: false, ok: false, required: false },
+      degraded: health.degraded,
+      checkedAt: health.checkedAt,
     };
-    if (!ok) return reply.code(503).send(body);
+    if (!health.ready) return reply.code(503).send(body);
     return body;
   });
 
+  app.get("/metrics", async (req, reply) => {
+    reply.header("Cache-Control", CC_NO_STORE);
+    if (!ctx.observability.metricsEnabled()) {
+      return reply.code(404).type("text/plain").send("not found\n");
+    }
+    const authorization = Array.isArray(req.headers.authorization)
+      ? req.headers.authorization[0]
+      : req.headers.authorization;
+    if (!ctx.observability.metricsAuthorized(authorization)) {
+      reply.header("WWW-Authenticate", 'Bearer realm="metrics"');
+      return reply.code(401).type("text/plain").send("unauthorized\n");
+    }
+    return reply
+      .type("text/plain; version=0.0.4; charset=utf-8")
+      .send(await ctx.observability.renderPrometheus());
+  });
+
   // Public CDN: approved + public + enabled stickers only (no cookie)
-  const cdnLimiter = new RateLimiter(120, 60_000);
   app.get<{ Params: { id: string }; Querystring: { v?: string } }>(
     "/cdn/s/:id",
     async (req, reply) => {
-      const ip =
-        (req.headers["cf-connecting-ip"] as string | undefined) ||
-        req.ip ||
-        "unknown";
-      if (!cdnLimiter.tryTake(`cdn:${ip}`)) {
-        return reply.code(429).send({ error: "rate limited" });
-      }
+      const ip = clientIp(req, ctx.cfg);
+      if (
+        !(await enforceRateLimit(
+          reply,
+          "cdn_sticker",
+          [`ip:${ip}`],
+          ctx.cfg.rateLimitCdnPerMinute,
+          "local",
+        ))
+      ) return;
       // Strip accidental extension from id (e.g. sticker_xxx.png)
       let id = req.params.id || "";
       id = id.replace(/\.(png|jpe?g|gif|webp|bin)$/i, "");
@@ -639,10 +706,6 @@ export async function registerRoutes(
 
   // ── Auth (LINUX DO OAuth + local password + invites) ──
 
-  const authLoginLimiter = new RateLimiter(20, 60_000);
-  const authRegisterLimiter = new RateLimiter(10, 60_000);
-  const authInvitePeekLimiter = new RateLimiter(40, 60_000);
-
   app.get("/api/v1/auth/config", async (_req, reply) => {
     setPrivateNoStore(reply);
     const oauth = loadLinuxDoConfig();
@@ -667,6 +730,14 @@ export async function registerRoutes(
         .code(503)
         .send({ error: "LINUX DO OAuth 未配置（LINUXDO_CLIENT_ID/SECRET/REDIRECT_URI）" });
     }
+    if (
+      !(await enforceRateLimit(
+        reply,
+        "auth_oauth_start",
+        [`ip:${clientIp(req, ctx.cfg)}`],
+        ctx.cfg.rateLimitAuthOauthPerMinute,
+      ))
+    ) return;
     const state = newOAuthState();
     const q = req.query as { redirect?: string };
     await saveOauthState(ctx.db, state, { redirect: q.redirect || "/app" });
@@ -679,6 +750,14 @@ export async function registerRoutes(
       return reply.code(503).type("text/plain; charset=utf-8").send("LINUX DO 登录已关闭");
     }
     if (!oauth) return reply.code(503).send("oauth not configured");
+    if (
+      !(await enforceRateLimit(
+        reply,
+        "auth_oauth_callback",
+        [`ip:${clientIp(req, ctx.cfg)}`],
+        ctx.cfg.rateLimitAuthOauthPerMinute,
+      ))
+    ) return;
     const q = req.query as { code?: string; state?: string; error?: string };
     if (q.error) return reply.code(400).send(`oauth error: ${q.error}`);
     if (!q.code || !q.state) return reply.code(400).send("missing code/state");
@@ -737,14 +816,19 @@ export async function registerRoutes(
     if (!ctx.cfg.localAuthEnabled) {
       return reply.code(503).send({ error: "local_auth_disabled" });
     }
-    const ip = clientIp(req);
-    if (!authRegisterLimiter.tryTake(`reg:${ip}`)) {
-      return reply.code(429).send({ error: "rate limited" });
-    }
+    const ip = clientIp(req, ctx.cfg);
     const usernameRaw = String(req.body?.username || "");
     const password = String(req.body?.password || "");
     const inviteCode = String(req.body?.inviteCode || "");
     const name = req.body?.name ? String(req.body.name).trim() : undefined;
+    if (
+      !(await enforceRateLimit(
+        reply,
+        "auth_register",
+        [`ip:${ip}`, `username:${usernameRaw.trim().toLowerCase() || "-"}`],
+        ctx.cfg.rateLimitAuthRegisterPerMinute,
+      ))
+    ) return;
 
     let username: string;
     try {
@@ -857,16 +941,18 @@ export async function registerRoutes(
       if (!ctx.cfg.localAuthEnabled) {
         return reply.code(503).send({ error: "local_auth_disabled" });
       }
-      const ip = clientIp(req);
+      const ip = clientIp(req, ctx.cfg);
       const usernameRaw = String(req.body?.username || "").trim();
       const password = String(req.body?.password || "");
       const unameKey = usernameRaw.toLowerCase() || "-";
       if (
-        !authLoginLimiter.tryTake(`login:${ip}`) ||
-        !authLoginLimiter.tryTake(`loginu:${unameKey}`)
-      ) {
-        return reply.code(429).send({ error: "rate limited" });
-      }
+        !(await enforceRateLimit(
+          reply,
+          "auth_password_login",
+          [`ip:${ip}`, `username:${unameKey}`],
+          ctx.cfg.rateLimitAuthLoginPerMinute,
+        ))
+      ) return;
       const user = usernameRaw
         ? await getUserByUsername(ctx.db, usernameRaw)
         : undefined;
@@ -905,10 +991,15 @@ export async function registerRoutes(
   app.get<{ Params: { code: string } }>(
     "/api/v1/auth/invite/:code",
     async (req, reply) => {
-      const ip = clientIp(req);
-      if (!authInvitePeekLimiter.tryTake(`invpeek:${ip}`)) {
-        return reply.code(429).send({ error: "rate limited" });
-      }
+      const ip = clientIp(req, ctx.cfg);
+      if (
+        !(await enforceRateLimit(
+          reply,
+          "auth_invite_peek",
+          [`ip:${ip}`],
+          ctx.cfg.rateLimitInvitePeekPerMinute,
+        ))
+      ) return;
       const rec = await peekInviteCode(ctx.db, req.params.code);
       if (!rec) {
         return { valid: false };
@@ -2133,6 +2224,14 @@ export async function registerRoutes(
         .code(503)
         .send({ error: "disabled", message: "网页试聊已关闭" });
     }
+    if (
+      !(await enforceRateLimit(
+        reply,
+        "try_chat",
+        [`user:${user.id}`],
+        ctx.cfg.rateLimitTryChatPerMinute,
+      ))
+    ) return;
     try {
       const result = await ctx.tryChat.sendMessage({
         userId: user.id,
@@ -2469,6 +2568,24 @@ export async function registerRoutes(
 
   // ── Admin ────────────────────────────────────────────
 
+  app.get("/api/v1/admin/observability", async (req, reply) => {
+    const admin = await requireSuperAdmin(req, reply, ctx);
+    if (!admin) return;
+    const snapshot = await ctx.observability.collect(true);
+    return {
+      ...snapshot,
+      prometheus: {
+        enabled: ctx.cfg.metricsEnabled,
+        protected: ctx.cfg.metricsToken.length >= 16,
+        path: "/metrics",
+      },
+      rateLimiting: {
+        enabled: ctx.cfg.rateLimitEnabled,
+        ...ctx.rateLimiter.status(),
+      },
+    };
+  });
+
   app.get("/api/v1/admin/dashboard", async (req, reply) => {
     const admin = await requireAdmin(req, reply, ctx);
     if (!admin) return;
@@ -2516,6 +2633,10 @@ export async function registerRoutes(
         maxBotsPerWorker: ctx.cfg.maxBotsPerWorker,
         replyConcurrency: ctx.cfg.replyConcurrency,
         inboxMaxLen: ctx.cfg.inboxMaxLen,
+        inboxClaimIdleSec: ctx.cfg.inboxClaimIdleSec,
+        inboxMaxDeliveries: ctx.cfg.inboxMaxDeliveries,
+        inboxDeadLetterMaxLen: ctx.cfg.inboxDeadLetterMaxLen,
+        inboxShutdownGraceSec: ctx.cfg.inboxShutdownGraceSec,
         llmModel: ctx.cfg.llmModel,
         llmBaseUrl: ctx.cfg.llmBaseUrl,
         multiBubbleJson: ctx.cfg.multiBubbleJson,
@@ -2649,6 +2770,10 @@ export async function registerRoutes(
         maxBotsPerWorker: ctx.cfg.maxBotsPerWorker,
         replyConcurrency: ctx.cfg.replyConcurrency,
         inboxMaxLen: ctx.cfg.inboxMaxLen,
+        inboxClaimIdleSec: ctx.cfg.inboxClaimIdleSec,
+        inboxMaxDeliveries: ctx.cfg.inboxMaxDeliveries,
+        inboxDeadLetterMaxLen: ctx.cfg.inboxDeadLetterMaxLen,
+        inboxShutdownGraceSec: ctx.cfg.inboxShutdownGraceSec,
         llmModel: ctx.cfg.llmModel,
         llmBaseUrl: ctx.cfg.llmBaseUrl,
         multiBubbleJson: ctx.cfg.multiBubbleJson,
@@ -2669,11 +2794,12 @@ export async function registerRoutes(
     const pollableTotal = await listPollableBotIds(ctx.db)
       .then((ids) => ids.length)
       .catch(() => undefined);
-    const [nodes, fences, weights, currentRelease] = await Promise.all([
+    const [nodes, fences, weights, currentRelease, activeRollout] = await Promise.all([
       ctx.worker.listFleetNodes({ totalBots: pollableTotal }),
       listWorkerFences(ctx.db).catch(() => []),
       listWorkerWeights(ctx.db).catch(() => ({})),
       getCurrentRelease(ctx.db).catch(() => null),
+      ctx.otaRollout.getCurrent().catch(() => null),
     ]);
     const desiredVersion = currentRelease?.version ?? null;
     const statusMap = await getWorkerUpdateStatuses(
@@ -2727,6 +2853,8 @@ export async function registerRoutes(
       release: releaseSummary(currentRelease),
       appVersion: ctx.cfg.appVersion,
       otaEnabled: ctx.cfg.otaEnabled,
+      otaSignatureRequired: ctx.cfg.otaRequireSignature,
+      rollout: otaRolloutSummary(activeRollout),
     };
   });
 
@@ -2842,6 +2970,116 @@ export async function registerRoutes(
     };
   });
 
+  // ── Inbound dead letters (super-admin) ─────────────────
+
+  app.get("/api/v1/admin/inbox/dead-letters", async (req, reply) => {
+    const admin = await requireSuperAdmin(req, reply, ctx);
+    if (!admin) return;
+    const q = req.query as { limit?: string; cursor?: string };
+    const page = await listInboundDeadLetters(ctx.db, {
+      limit: Number(q.limit ?? "50"),
+      cursor: q.cursor?.trim() || undefined,
+    });
+    return {
+      ...page,
+      items: page.items.map((item) => ({
+        id: item.id,
+        sourceId: item.sourceId,
+        error: item.error,
+        deliveries: item.deliveries,
+        failedAt: item.failedAt,
+        job: item.job
+          ? {
+              id: String(item.job.id ?? ""),
+              botId: String(item.job.botId ?? ""),
+              peerId: String(item.job.peerId ?? ""),
+              text: String(item.job.text ?? "").slice(0, 500),
+              mediaOnly: Boolean(item.job.mediaOnly),
+              enqueuedAt: String(item.job.enqueuedAt ?? ""),
+              peerSequence: item.job.peerSequence ?? null,
+              hasSealedMedia: Boolean(item.job.sealedMediaRefs),
+            }
+          : null,
+      })),
+      depth: await ctx.db.redis.xlen("wa:inbox:dead"),
+    };
+  });
+
+  app.post<{ Body: { ids?: string[] } }>(
+    "/api/v1/admin/inbox/dead-letters/replay",
+    async (req, reply) => {
+      const admin = await requireSuperAdmin(req, reply, ctx);
+      if (!admin) return;
+      const ids = [
+        ...new Set(
+          (req.body?.ids ?? [])
+            .map((id) => String(id).trim())
+            .filter((id) => /^\d+-\d+$/.test(id)),
+        ),
+      ].slice(0, 100);
+      if (ids.length === 0) {
+        return reply.code(400).send({ error: "ids_required" });
+      }
+      const results = [];
+      for (const id of ids) {
+        const result = await replayInboundDeadLetter(
+          ctx.db,
+          id,
+          ctx.cfg.inboxMaxLen,
+        );
+        results.push({ id, ...result });
+        if (!result.ok && result.reason === "full") break;
+      }
+      const replayed = results.filter((r) => r.ok).length;
+      await writeAudit(ctx.db, "admin_inbox_dead_replay", admin.id, {
+        requested: ids.length,
+        replayed,
+        ids,
+      });
+      return {
+        ok: results.every((r) => r.ok),
+        replayed,
+        results,
+        depth: await ctx.db.redis.xlen("wa:inbox:dead"),
+      };
+    },
+  );
+
+  app.post<{ Body: { ids?: string[]; confirm?: string } }>(
+    "/api/v1/admin/inbox/dead-letters/delete",
+    async (req, reply) => {
+      const admin = await requireSuperAdmin(req, reply, ctx);
+      if (!admin) return;
+      const hasIds = Array.isArray(req.body?.ids);
+      const ids = hasIds
+        ? [
+            ...new Set(
+              (req.body?.ids ?? [])
+                .map((id) => String(id).trim())
+                .filter((id) => /^\d+-\d+$/.test(id)),
+            ),
+          ].slice(0, 200)
+        : undefined;
+      if (hasIds && ids?.length === 0) {
+        return reply.code(400).send({ error: "ids_required" });
+      }
+      if (!hasIds && req.body?.confirm !== "PURGE_ALL") {
+        return reply.code(400).send({ error: "confirm_PURGE_ALL_required" });
+      }
+      const deleted = await deleteInboundDeadLetters(ctx.db, ids);
+      await writeAudit(ctx.db, "admin_inbox_dead_delete", admin.id, {
+        all: !hasIds,
+        deleted,
+        ids: ids ?? [],
+      });
+      return {
+        ok: true,
+        deleted,
+        depth: await ctx.db.redis.xlen("wa:inbox:dead"),
+      };
+    },
+  );
+
   // ── OTA releases (super-admin) ─────────────────────────
 
   app.get("/api/v1/admin/releases/current", async (req, reply) => {
@@ -2853,6 +3091,10 @@ export async function registerRoutes(
       summary: releaseSummary(cur),
       appVersion: ctx.cfg.appVersion,
       otaEnabled: ctx.cfg.otaEnabled,
+      signaturePolicy: {
+        required: ctx.cfg.otaRequireSignature,
+        publicKeyConfigured: Boolean(ctx.cfg.otaSigningPublicKey),
+      },
     };
   });
 
@@ -2870,6 +3112,110 @@ export async function registerRoutes(
       currentVersion: current?.version ?? null,
       appVersion: ctx.cfg.appVersion,
     };
+  });
+
+  app.get("/api/v1/admin/releases/rollouts/current", async (req, reply) => {
+    const admin = await requireSuperAdmin(req, reply, ctx);
+    if (!admin) return;
+    const rollout = await ctx.otaRollout.getCurrent();
+    return { rollout, summary: otaRolloutSummary(rollout) };
+  });
+
+  app.get("/api/v1/admin/releases/rollouts", async (req, reply) => {
+    const admin = await requireSuperAdmin(req, reply, ctx);
+    if (!admin) return;
+    const q = req.query as { limit?: string };
+    const rollouts = await ctx.otaRollout.list(Number(q.limit ?? "20"));
+    return {
+      rollouts,
+      summaries: rollouts.map((row) => otaRolloutSummary(row)),
+    };
+  });
+
+  app.post<{
+    Body: {
+      version?: string;
+      rollbackVersion?: string;
+      canaryCount?: number;
+      batchSize?: number;
+      bakeSeconds?: number;
+      nodeTimeoutSeconds?: number;
+      autoRollback?: boolean;
+      force?: boolean;
+    };
+  }>("/api/v1/admin/releases/rollouts", async (req, reply) => {
+    const admin = await requireSuperAdmin(req, reply, ctx);
+    if (!admin) return;
+    if (!ctx.cfg.otaEnabled) {
+      return reply.code(400).send({ error: "OTA_ENABLED=false" });
+    }
+    let version = (req.body?.version || "").trim();
+    if (!version) version = (await getCurrentRelease(ctx.db))?.version ?? "";
+    if (!version) return reply.code(400).send({ error: "no_current_release" });
+    try {
+      const release = await getReleaseMeta(ctx.db, version);
+      if (!release) throw new Error("release_not_found");
+      assertReleaseSignature(release, {
+        publicKeyPem: ctx.cfg.otaSigningPublicKey,
+        required: ctx.cfg.otaRequireSignature,
+      });
+      const rollout = await ctx.otaRollout.create({
+        version,
+        rollbackVersion: req.body?.rollbackVersion,
+        canaryCount: req.body?.canaryCount,
+        batchSize: req.body?.batchSize,
+        bakeSeconds: req.body?.bakeSeconds,
+        nodeTimeoutSeconds: req.body?.nodeTimeoutSeconds,
+        autoRollback: req.body?.autoRollback,
+        force: req.body?.force,
+        actorId: admin.id,
+        actorUsername: admin.username ?? null,
+      });
+      await writeAudit(ctx.db, "admin_ota_rollout_started", admin.id, {
+        rolloutId: rollout.id,
+        version: rollout.version,
+        rollbackVersion: rollout.rollbackVersion,
+        nodes: rollout.nodes.length,
+        canaryCount: rollout.canaryCount,
+        batchSize: rollout.batchSize,
+        bakeSeconds: rollout.bakeSeconds,
+        autoRollback: rollout.autoRollback,
+      });
+      return {
+        ok: true,
+        rollout,
+        summary: otaRolloutSummary(rollout),
+        message: `灰度发布已启动：先更新 ${rollout.canaryCount} 个金丝雀节点`,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return reply
+        .code(err instanceof OtaRolloutBusyError ? 409 : 400)
+        .send({ error: message });
+    }
+  });
+
+  app.post<{
+    Params: { rolloutId: string };
+    Body: { rollback?: boolean };
+  }>("/api/v1/admin/releases/rollouts/:rolloutId/abort", async (req, reply) => {
+    const admin = await requireSuperAdmin(req, reply, ctx);
+    if (!admin) return;
+    const id = decodeURIComponent(req.params.rolloutId || "").trim();
+    if (!id) return reply.code(400).send({ error: "rolloutId required" });
+    try {
+      const rollout = await ctx.otaRollout.abort(id, req.body?.rollback !== false);
+      await writeAudit(ctx.db, "admin_ota_rollout_aborted", admin.id, {
+        rolloutId: id,
+        rollback: req.body?.rollback !== false,
+      });
+      return { ok: true, rollout, summary: otaRolloutSummary(rollout) };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return reply
+        .code(err instanceof OtaRolloutBusyError ? 409 : 400)
+        .send({ error: message });
+    }
   });
 
   /**
@@ -2895,6 +3241,7 @@ export async function registerRoutes(
         dataBase64?: string;
       }>;
       setCurrent?: boolean;
+      signature?: ReleaseSignature | null;
     };
   }>("/api/v1/admin/releases", { bodyLimit: ctx.cfg.uploadBodyLimit }, async (req, reply) => {
     const admin = await requireSuperAdmin(req, reply, ctx);
@@ -2930,6 +3277,11 @@ export async function registerRoutes(
           version: body.version || "",
           files,
           createdBy: admin.username || admin.id,
+          signature: body.signature,
+        });
+        assertReleaseSignature(meta, {
+          publicKeyPem: ctx.cfg.otaSigningPublicKey,
+          required: ctx.cfg.otaRequireSignature,
         });
         await publishRelease(ctx.db, meta, {
           setCurrent: body.setCurrent !== false,
@@ -2978,6 +3330,11 @@ export async function registerRoutes(
           version: body.version || "",
           files: entries,
           createdBy: admin.username || admin.id,
+          signature: body.signature,
+        });
+        assertReleaseSignature(meta, {
+          publicKeyPem: ctx.cfg.otaSigningPublicKey,
+          required: ctx.cfg.otaRequireSignature,
         });
         await publishRelease(ctx.db, meta, {
           setCurrent: body.setCurrent !== false,
@@ -3008,6 +3365,12 @@ export async function registerRoutes(
         return reply.code(400).send({ error: "version required" });
       }
       try {
+        const candidate = await getReleaseMeta(ctx.db, version);
+        if (!candidate) throw new Error("release_not_found");
+        assertReleaseSignature(candidate, {
+          publicKeyPem: ctx.cfg.otaSigningPublicKey,
+          required: ctx.cfg.otaRequireSignature,
+        });
         const meta = await setCurrentRelease(ctx.db, version);
         await writeAudit(ctx.db, "admin_release_set_current", admin.id, {
           version,
@@ -3056,6 +3419,12 @@ export async function registerRoutes(
       }
     }
     try {
+      const release = await getReleaseMeta(ctx.db, version);
+      if (!release) throw new Error("release_not_found");
+      assertReleaseSignature(release, {
+        publicKeyPem: ctx.cfg.otaSigningPublicKey,
+        required: ctx.cfg.otaRequireSignature,
+      });
       const status = await enqueueWorkerUpdate(ctx.db, workerId, {
         version,
         requestedAt: new Date().toISOString(),
@@ -3101,6 +3470,18 @@ export async function registerRoutes(
         return reply.code(400).send({ error: "no_current_release" });
       }
       version = cur.version;
+    }
+    try {
+      const release = await getReleaseMeta(ctx.db, version);
+      if (!release) throw new Error("release_not_found");
+      assertReleaseSignature(release, {
+        publicKeyPem: ctx.cfg.otaSigningPublicKey,
+        required: ctx.cfg.otaRequireSignature,
+      });
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
     const nodes = await ctx.worker.listFleetNodes();
     const targets = nodes.filter(
@@ -3677,11 +4058,7 @@ export async function registerRoutes(
         .code(503)
         .send({ error: "runtime settings manager not initialized" });
     }
-    return {
-      ...ctx.settings.view(),
-      warnings: ctx.settings.currentWarnings(),
-      canEdit: true,
-    };
+    return { ...(await ctx.settings.adminView()), canEdit: true };
   });
 
   app.patch<{
@@ -3711,6 +4088,26 @@ export async function registerRoutes(
       if (err instanceof RuntimeSettingsUnavailableError) {
         return reply.code(503).send({ error: err.message });
       }
+      if (err instanceof RuntimeSettingsBusyError) {
+        return reply.code(409).send({
+          error: "runtime_settings_busy",
+          message: err.message,
+        });
+      }
+      if (err instanceof InvalidRuntimeSettingError) {
+        return reply.code(400).send({
+          error: "invalid_runtime_setting",
+          key: err.key,
+          message: err.message,
+        });
+      }
+      if (err instanceof RuntimeSettingsSecretError) {
+        return reply.code(503).send({
+          error: "runtime_secret_key_unavailable",
+          key: err.key,
+          message: err.message,
+        });
+      }
       throw err;
     }
     if (result.changed.length) {
@@ -3720,8 +4117,7 @@ export async function registerRoutes(
       });
     }
     return {
-      ...result.view,
-      warnings: result.warnings,
+      ...(await ctx.settings.adminView()),
       changed: result.changed,
       restartRequired: result.restartRequired,
       canEdit: true,
@@ -3744,12 +4140,58 @@ export async function registerRoutes(
       changed: result.changed,
     });
     return {
-      ...result.view,
-      warnings: result.warnings,
+      ...(await ctx.settings.adminView()),
       changed: result.changed,
       restartRequired: result.restartRequired,
       canEdit: true,
     };
+  });
+
+  app.post<{
+    Body: { revision?: number };
+  }>("/api/v1/admin/settings/runtime/rollback", async (req, reply) => {
+    const admin = await requireSuperAdmin(req, reply, ctx);
+    if (!admin) return;
+    if (!ctx.settings) {
+      return reply
+        .code(503)
+        .send({ error: "runtime settings manager not initialized" });
+    }
+    const revision = Number(req.body?.revision);
+    try {
+      const result = await ctx.settings.rollback(
+        revision,
+        admin.username || admin.id,
+      );
+      if (result.changed.length) {
+        await writeAudit(ctx.db, "runtime_settings_rolled_back", admin.id, {
+          targetRevision: revision,
+          newRevision: result.view.revision,
+          changed: result.changed,
+          restartRequired: result.restartRequired,
+        });
+      }
+      return {
+        ...(await ctx.settings.adminView()),
+        changed: result.changed,
+        restartRequired: result.restartRequired,
+        canEdit: true,
+      };
+    } catch (err) {
+      if (err instanceof RuntimeSettingsRevisionNotFoundError) {
+        return reply.code(404).send({ error: "runtime_revision_not_found", message: err.message });
+      }
+      if (err instanceof RuntimeSettingsUnavailableError) {
+        return reply.code(503).send({ error: err.message });
+      }
+      if (err instanceof RuntimeSettingsBusyError) {
+        return reply.code(409).send({ error: "runtime_settings_busy", message: err.message });
+      }
+      if (err instanceof RuntimeSettingsSecretError) {
+        return reply.code(503).send({ error: "runtime_secret_key_unavailable", message: err.message });
+      }
+      throw err;
+    }
   });
 
   app.get("/api/v1/admin/bots", async (req, reply) => {

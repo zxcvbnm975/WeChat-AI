@@ -16,6 +16,7 @@ const HOP_BY_HOP = new Set([
   "x-forwarded-for",
   "x-forwarded-proto",
   "x-real-ip",
+  "x-wechat-ai-proxy-secret",
 ]);
 
 /** @type {Map<string, { url: string, healthy: boolean, lastCheck: number, failCount: number }>} */

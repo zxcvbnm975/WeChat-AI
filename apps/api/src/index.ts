@@ -4,7 +4,12 @@ import { fileURLToPath } from "node:url";
 import Fastify from "fastify";
 import compress from "@fastify/compress";
 import { ChatService, TryChatService } from "@wechat-ai/core";
-import { openDatabase, seedPersonas, setRedisCommandHook } from "@wechat-ai/db";
+import {
+  openDatabase,
+  otaPublicKeyId,
+  seedPersonas,
+  setRedisCommandHook,
+} from "@wechat-ai/db";
 import { LlmClient } from "@wechat-ai/llm";
 import { BotLoginSessionManager } from "./bot-login-sessions.js";
 import {
@@ -36,6 +41,11 @@ import {
 } from "./static-pages.js";
 import { BotWorkerManager } from "./worker.js";
 import { loadLinuxDoConfig } from "./oauth-linuxdo.js";
+import { createPlatformFetch } from "./platform-egress.js";
+import { Observability, registerObservability } from "./observability.js";
+import { DistributedRateLimiter } from "./rate-limit.js";
+import { confirmPendingOtaRollback } from "./ota-rollback.js";
+import { OtaRolloutManager } from "./ota-rollout.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -50,6 +60,20 @@ process.on("uncaughtException", (err) => {
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
+  if (cfg.otaRequireSignature && !cfg.otaSigningPublicKey) {
+    throw new Error(
+      "OTA_REQUIRE_SIGNATURE=true requires OTA_SIGNING_PUBLIC_KEY_FILE or OTA_SIGNING_PUBLIC_KEY",
+    );
+  }
+  if (cfg.otaSigningPublicKey) {
+    try {
+      console.log(
+        `[ota] signature ${cfg.otaRequireSignature ? "required" : "optional"} keyId=${otaPublicKeyId(cfg.otaSigningPublicKey)}`,
+      );
+    } catch {
+      throw new Error("OTA signing public key is not a valid Ed25519/SPKI PEM key");
+    }
+  }
   console.log(`[config] repoRoot=${cfg.repoRoot}`);
   console.log(`[config] redis=${cfg.redisUrl}`);
   console.log(
@@ -109,13 +133,19 @@ async function main(): Promise<void> {
     });
   }
 
-  // Platform (admin) LLM: direct. User custom APIs + search: TOOLS gateway only.
+  // Platform (admin) LLM: direct, but only through the guarded egress layer.
+  // User custom APIs + search: TOOLS gateway only.
+  const platformFetch = createPlatformFetch({
+    allowPrivateNetwork: cfg.llmAllowPrivateNetwork,
+    allowInsecureHttp: cfg.llmAllowInsecureHttp,
+  });
   const llm = LlmClient.forPlatform({
     baseURL: cfg.llmBaseUrl,
     apiKey: cfg.llmApiKey || "missing",
     model: cfg.llmModel,
     toolsBaseUrl: cfg.toolsBaseUrl || undefined,
     toolsApiKey: cfg.toolsApiKey || undefined,
+    fetchImpl: platformFetch,
   });
   if (!cfg.llmApiKey) {
     console.warn("[warn] LLM_API_KEY not set (platform / admin LLM)");
@@ -148,6 +178,7 @@ async function main(): Promise<void> {
         apiKey: cfg.visionApiKey || cfg.llmApiKey || "missing",
         model: cfg.visionModel || cfg.llmModel,
         maxTokens: cfg.visionCaptionMaxTokens,
+        fetchImpl: platformFetch,
       })
     : null;
   if (cfg.visionEnabled) {
@@ -218,9 +249,13 @@ async function main(): Promise<void> {
     chatflowMaxNodes: cfg.chatflowMaxNodes,
   });
 
+  const rateLimiter = new DistributedRateLimiter(db, cfg.rateLimitKeySecret);
+
   const worker = new BotWorkerManager({
     db,
     chat,
+    rateLimiter,
+    rateLimitEnabled: cfg.rateLimitEnabled,
     stickerSendEnabled: cfg.stickerSendEnabled,
     maxStickersPerReply: cfg.maxStickersPerReply,
     visionEnabled: cfg.visionEnabled,
@@ -238,6 +273,14 @@ async function main(): Promise<void> {
     workerWeightTtlSec: cfg.workerWeightTtlSec,
     replyConcurrency: cfg.replyConcurrency,
     inboxMaxLen: cfg.inboxMaxLen,
+    inboxClaimIdleSec: cfg.inboxClaimIdleSec,
+    inboxMaxDeliveries: cfg.inboxMaxDeliveries,
+    inboxDeadLetterMaxLen: cfg.inboxDeadLetterMaxLen,
+    inboxShutdownGraceSec: cfg.inboxShutdownGraceSec,
+    // Prefer the dedicated master secret; REDIS_URL is a shared per-deployment
+    // fallback so media coordinates are still ciphertext when provider secrets
+    // are not enabled. Rotating either only affects still-pending media jobs.
+    inboxPayloadSecret: cfg.llmProviderSecret || cfg.redisUrl,
     splitReply: cfg.splitReply,
     maxReplyChunks: cfg.maxReplyChunks,
     maxChunkChars: cfg.maxChunkChars,
@@ -280,6 +323,8 @@ async function main(): Promise<void> {
     otaEnabled: cfg.otaEnabled,
     otaAllowInstall: cfg.otaAllowInstall,
     otaStagingDir: cfg.otaStagingDir,
+    otaSigningPublicKey: cfg.otaSigningPublicKey,
+    otaRequireSignature: cfg.otaRequireSignature,
     log: (msg, extra) => {
       if (extra) console.log(msg, extra);
       else console.log(msg);
@@ -289,12 +334,40 @@ async function main(): Promise<void> {
   runtimeTargets = { chat, tryChat, worker, activityBus };
   settings.start();
 
+  const observability = new Observability({
+    db,
+    cfg,
+    worker,
+    settings,
+    activityBus,
+    log: (message) => console.warn(message),
+  });
+  const otaRollout = new OtaRolloutManager(
+    db,
+    worker,
+    {
+      canaryCount: cfg.otaRolloutCanaryCount,
+      batchSize: cfg.otaRolloutBatchSize,
+      bakeSeconds: cfg.otaRolloutBakeSec,
+      nodeTimeoutSeconds: cfg.otaRolloutNodeTimeoutSec,
+    },
+    (message) => console.log(message),
+  );
+  const redisMetricsHook = observability.redisHook();
+  rateLimiter.setObserver((event) => observability.recordRateLimit(event));
+  setRedisCommandHook((info) => {
+    activityBus.noteRedisCmd(info);
+    redisMetricsHook(info);
+  });
+  observability.start();
+
   const loginSessions = new BotLoginSessionManager(db, worker);
   // Stickers / OTA blob upload as JSON base64 (~4/3 raw); allow up to ~12MB payload
   // 12MB is only needed by the upload routes; as a global default it let any
   // unauthenticated POST make the process buffer 12MB before a handler ran.
   // Those routes set `bodyLimit: cfg.uploadBodyLimit` per route instead.
   const app = Fastify(buildFastifyOptions(cfg));
+  registerObservability(app, observability);
 
   const rawLogLevel = (process.env.LOG_LEVEL ?? "").trim();
   if (rawLogLevel && rawLogLevel.toLowerCase() !== cfg.logLevel) {
@@ -328,6 +401,9 @@ async function main(): Promise<void> {
     cfg,
     activityBus,
     settings,
+    observability,
+    rateLimiter,
+    otaRollout,
   });
 
   const publicDir = path.join(__dirname, "../public");
@@ -457,11 +533,13 @@ async function main(): Promise<void> {
       : "[oauth] LINUX DO 未配置（设置 LINUXDO_CLIENT_ID/SECRET/REDIRECT_URI）",
   );
 
+  let otaBootHealthy = !cfg.workerEnabled;
   if (cfg.workerEnabled) {
     // Do not block process forever if Redis is slow; start() is still awaited
     // but bootstrap is now batched. Log clearly on failure.
     try {
       await worker.start();
+      otaBootHealthy = true;
     } catch (err) {
       console.error(
         "[worker] start failed (API stays up; check Redis / logs):",
@@ -471,12 +549,29 @@ async function main(): Promise<void> {
   } else {
     console.log("WORKER_ENABLED=false");
   }
+  if (otaBootHealthy) {
+    const confirmOtaBoot = () => {
+      try {
+        if (confirmPendingOtaRollback(cfg.repoRoot, cfg.appVersion)) {
+          console.log(
+            `[ota] boot confirmed version=${cfg.appVersion} after ${cfg.otaBootStabilitySec}s`,
+          );
+        }
+      } catch (err) {
+        console.warn("[ota] failed to clear rollback marker:", err);
+      }
+    };
+    setTimeout(confirmOtaBoot, cfg.otaBootStabilitySec * 1000).unref?.();
+  }
+  otaRollout.start();
 
   let shuttingDown = false;
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    settings.stop();
+    await settings.stopAsync().catch(() => undefined);
+    await observability.stop().catch(() => undefined);
+    otaRollout.stop();
     // Await the fleet deregistration so peers re-claim this node's bots
     // immediately instead of waiting out the lease TTL.
     await worker.stopAsync().catch(() => undefined);

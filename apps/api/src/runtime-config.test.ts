@@ -1,9 +1,16 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import type { Db } from "@wechat-ai/db";
-import { loadConfig, type AppConfig } from "./config.js";
+import { K, type Db } from "@wechat-ai/db";
+import {
+  isCorsOriginAllowed,
+  loadConfig,
+  type AppConfig,
+} from "./config.js";
 import {
   RuntimeConfigManager,
+  InvalidRuntimeSettingError,
+  RuntimeSettingsBusyError,
+  RuntimeSettingsSecretError,
   RuntimeSettingsUnavailableError,
   SECRET_CLEAR,
   SECRET_MASK,
@@ -19,14 +26,31 @@ import {
  * Minimal in-memory stand-in for the Redis surface the manager touches:
  * one JSON doc plus the SET NX lock guarding its read-modify-write.
  */
-function fakeDb(): Db & { store: Map<string, unknown>; strings: Map<string, string> } {
+type FakeDb = Db & {
+  store: Map<string, unknown>;
+  strings: Map<string, string>;
+  lists: Map<string, string[]>;
+  sets: Map<string, Set<string>>;
+  zsets: Map<string, Map<string, number>>;
+};
+
+function fakeDb(): FakeDb {
   const store = new Map<string, unknown>();
   const strings = new Map<string, string>();
+  const lists = new Map<string, string[]>();
+  const sets = new Map<string, Set<string>>();
+  const zsets = new Map<string, Map<string, number>>();
   return {
     store,
     strings,
+    lists,
+    sets,
+    zsets,
     async getJson<T>(key: string): Promise<T | null> {
       return (store.get(key) as T) ?? null;
+    },
+    async mgetJson<T>(keys: string[]): Promise<Array<T | null>> {
+      return keys.map((key) => (store.get(key) as T) ?? null);
     },
     async setJson(key: string, value: unknown): Promise<void> {
       store.set(key, JSON.parse(JSON.stringify(value)));
@@ -38,6 +62,99 @@ function fakeDb(): Db & { store: Map<string, unknown>; strings: Map<string, stri
       }
     },
     redis: {
+      async llen(key: string): Promise<number> {
+        return lists.get(key)?.length ?? 0;
+      },
+      async lrange(key: string, start: number, end: number): Promise<string[]> {
+        const rows = lists.get(key) ?? [];
+        return rows.slice(start, end < 0 ? undefined : end + 1);
+      },
+      async sadd(key: string, ...members: string[]): Promise<number> {
+        const set = sets.get(key) ?? new Set<string>();
+        let added = 0;
+        for (const member of members) {
+          if (!set.has(member)) added++;
+          set.add(member);
+        }
+        sets.set(key, set);
+        return added;
+      },
+      async smembers(key: string): Promise<string[]> {
+        return [...(sets.get(key) ?? [])];
+      },
+      async srem(key: string, ...members: string[]): Promise<number> {
+        const set = sets.get(key);
+        if (!set) return 0;
+        let removed = 0;
+        for (const member of members) if (set.delete(member)) removed++;
+        return removed;
+      },
+      async zadd(key: string, score: number, member: string): Promise<number> {
+        const set = zsets.get(key) ?? new Map<string, number>();
+        const added = set.has(member) ? 0 : 1;
+        set.set(member, Number(score));
+        zsets.set(key, set);
+        return added;
+      },
+      async zrange(key: string, start: number, end: number): Promise<string[]> {
+        const rows = [...(zsets.get(key) ?? new Map<string, number>())]
+          .sort((a, b) => a[1] - b[1])
+          .map(([member]) => member);
+        return rows.slice(start, end < 0 ? undefined : end + 1);
+      },
+      async zrem(key: string, ...members: string[]): Promise<number> {
+        const set = zsets.get(key);
+        if (!set) return 0;
+        let removed = 0;
+        for (const member of members) if (set.delete(member)) removed++;
+        return removed;
+      },
+      async zremrangebyscore(key: string, min: number, max: number): Promise<number> {
+        const set = zsets.get(key);
+        if (!set) return 0;
+        let removed = 0;
+        for (const [member, score] of [...set]) {
+          if (score >= Number(min) && score <= Number(max)) {
+            set.delete(member);
+            removed++;
+          }
+        }
+        return removed;
+      },
+      multi() {
+        const ops: Array<() => unknown> = [];
+        const api = {
+          set(key: string, value: string) {
+            ops.push(() => {
+              strings.set(key, value);
+              store.set(key, JSON.parse(value));
+              return "OK";
+            });
+            return api;
+          },
+          lpush(key: string, ...values: string[]) {
+            ops.push(() => {
+              const rows = lists.get(key) ?? [];
+              rows.unshift(...values);
+              lists.set(key, rows);
+              return rows.length;
+            });
+            return api;
+          },
+          ltrim(key: string, start: number, end: number) {
+            ops.push(() => {
+              const rows = lists.get(key) ?? [];
+              lists.set(key, rows.slice(start, end < 0 ? undefined : end + 1));
+              return "OK";
+            });
+            return api;
+          },
+          async exec() {
+            return ops.map((op) => [null, op()] as [null, unknown]);
+          },
+        };
+        return api;
+      },
       async set(
         key: string,
         value: string,
@@ -52,13 +169,28 @@ function fakeDb(): Db & { store: Map<string, unknown>; strings: Map<string, stri
       async get(key: string): Promise<string | null> {
         return strings.get(key) ?? null;
       },
+      async eval(
+        script: string,
+        _numKeys: number,
+        key: string,
+        owner: string,
+        _ttl?: string,
+      ): Promise<number> {
+        if (strings.get(key) !== owner) return 0;
+        if (script.includes('redis.call("del"')) {
+          strings.delete(key);
+        }
+        // The in-memory fake does not model TTL; an owned EXPIRE succeeds.
+        return 1;
+      },
     },
-  } as unknown as Db & { store: Map<string, unknown>; strings: Map<string, string> };
+  } as unknown as FakeDb;
 }
 
 function baseConfig(env: Record<string, string> = {}): AppConfig {
   return loadConfig({
     REDIS_URL: "redis://127.0.0.1:6379",
+    LLM_PROVIDER_SECRET: "runtime-settings-test-master-key",
     ...env,
   } as NodeJS.ProcessEnv);
 }
@@ -77,13 +209,11 @@ describe("runtime settings spec", () => {
   it("excludes bootstrap-critical config", () => {
     const forbidden = [
       "redisUrl",
-      "llmBaseUrl",
-      "llmApiKey",
-      "llmModel",
       "llmProviderSecret",
+      "rateLimitKeySecret",
+      "originProxySecret",
       "sessionCookieName",
       "cookieSecure",
-      "publicBaseUrl",
       "corsOrigins",
       "host",
       "port",
@@ -113,29 +243,47 @@ describe("runtime settings spec", () => {
       "host",
       "port",
       "repoRoot",
-      // platform LLM credentials
-      "llmBaseUrl",
-      "llmApiKey",
-      "llmModel",
       // vision endpoint credentials — same trust level as the platform LLM
       "visionBaseUrl",
       "visionApiKey",
+      "llmAllowPrivateNetwork",
+      "llmAllowInsecureHttp",
       // vision endpoint credentials — dialed directly like the platform LLM,
       // and they fall back to it when empty, so same rule applies
       "visionBaseUrl",
       "visionApiKey",
       // secrets whose rotation breaks stored data or locks admins out
       "llmProviderSecret",
+      "rateLimitKeySecret",
+      "originProxySecret",
       "token",
       "adminIds",
+      // OTA trust roots and rollout safety rails are deployment controls.
+      "otaSigningPublicKey",
+      "otaRequireSignature",
+      "otaRolloutCanaryCount",
+      "otaRolloutBatchSize",
+      "otaRolloutBakeSec",
+      "otaRolloutNodeTimeoutSec",
+      "otaBootStabilitySec",
       // cookie / URL surface
       "sessionCookieName",
       "cookieSecure",
-      "publicBaseUrl",
       "corsOrigins",
       // derived, not directly settable
       "appVersion",
       "uploadBodyLimit",
+      // Observability endpoints/tokens are deployment-level security controls.
+      "metricsEnabled",
+      "metricsToken",
+      "otelExporterEndpoint",
+      "otelMetricsEndpoint",
+      "otelTracesEndpoint",
+      "otelHeaders",
+      "otelProtocol",
+      "otelServiceName",
+      "otelExportIntervalMs",
+      "otelTraceSampleRate",
       // no consumer: the default persona comes from the DB is_default flag
       "defaultPersonaSlug",
     ]);
@@ -188,6 +336,44 @@ describe("runtime settings spec", () => {
     const csv = SETTING_SPEC_BY_KEY.get("chatflowHttpAllowlist")!;
     assert.equal(coerceSetting(csv, " a.com , ,b.com "), "a.com,b.com");
   });
+
+  it("normalizes platform URLs and rejects unsafe or malformed values", () => {
+    const llmBase = SETTING_SPEC_BY_KEY.get("llmBaseUrl")!;
+    const publicBase = SETTING_SPEC_BY_KEY.get("publicBaseUrl")!;
+    const model = SETTING_SPEC_BY_KEY.get("llmModel")!;
+
+    assert.equal(
+      coerceSetting(llmBase, " https://api.example.com/v1/ "),
+      "https://api.example.com/v1",
+    );
+    assert.equal(
+      coerceSetting(publicBase, "https://ai.example.com/"),
+      "https://ai.example.com",
+    );
+    assert.equal(coerceSetting(publicBase, "https://ai.example.com/app"), null);
+    assert.equal(coerceSetting(publicBase, "ftp://ai.example.com"), null);
+    assert.equal(
+      coerceSetting(llmBase, "https://user:pass@api.example.com/v1"),
+      null,
+    );
+    assert.equal(coerceSetting(llmBase, "https://api.example.com/v1?q=1"), null);
+    assert.equal(coerceSetting(model, "  gpt-4.1-mini  "), "gpt-4.1-mini");
+    assert.equal(coerceSetting(model, "   "), null);
+  });
+
+  it("marks platform settings as restart-gated and the API key as secret", () => {
+    for (const key of [
+      "llmBaseUrl",
+      "llmApiKey",
+      "llmModel",
+      "publicBaseUrl",
+    ] as const) {
+      const spec = SETTING_SPEC_BY_KEY.get(key)!;
+      assert.equal(spec.group, "platform");
+      assert.equal(spec.restart, true);
+    }
+    assert.equal(SETTING_SPEC_BY_KEY.get("llmApiKey")!.type, "secret");
+  });
 });
 
 describe("RuntimeConfigManager", () => {
@@ -205,6 +391,7 @@ describe("RuntimeConfigManager", () => {
       cfg,
       (changed) => applied.push(new Set(changed)),
       () => {},
+      async () => ["93.184.216.34"],
     );
     await mgr.init();
   });
@@ -214,6 +401,45 @@ describe("RuntimeConfigManager", () => {
     assert.equal(v.overriddenCount, 0);
     assert.equal(cfg.chatflowMaxSteps, 32);
     assert.equal(applied.length, 0);
+  });
+
+  it("loads persisted platform settings before services are constructed", async () => {
+    const bootstrapDb = fakeDb();
+    bootstrapDb.store.set(K.runtimeSettings, {
+      values: {
+        llmBaseUrl: "https://boot.example.com/v1",
+        llmApiKey: "sk-from-redis",
+        llmModel: "boot-model",
+        publicBaseUrl: "https://chat.example.com",
+      },
+      updatedAt: "2026-08-29T00:00:00.000Z",
+      updatedBy: "super-admin",
+    });
+    const bootstrapCfg = baseConfig({ LLM_API_KEY: "" });
+    const bootstrapMgr = new RuntimeConfigManager(
+      bootstrapDb,
+      bootstrapCfg,
+      () => {},
+      () => {},
+    );
+
+    await bootstrapMgr.init();
+    assert.equal(bootstrapCfg.llmBaseUrl, "https://boot.example.com/v1");
+    assert.equal(bootstrapCfg.llmApiKey, "sk-from-redis");
+    assert.equal(bootstrapCfg.llmModel, "boot-model");
+    assert.equal(bootstrapCfg.publicBaseUrl, "https://chat.example.com");
+    assert.equal(
+      bootstrapMgr.view().items.find((i) => i.key === "llmApiKey")!.value,
+      SECRET_MASK,
+    );
+    const migrated = bootstrapDb.store.get(K.runtimeSettings) as {
+      values: { llmApiKey: { kind: string; ciphertext: string } };
+      secretStorageVersion: number;
+    };
+    assert.equal(migrated.secretStorageVersion, 1);
+    assert.equal(migrated.values.llmApiKey.kind, "encrypted-secret");
+    assert.match(migrated.values.llmApiKey.ciphertext, /^v1\./);
+    assert.doesNotMatch(JSON.stringify(migrated), /sk-from-redis/);
   });
 
   it("mutates the live cfg object in place and reports the diff", async () => {
@@ -226,6 +452,45 @@ describe("RuntimeConfigManager", () => {
     assert.equal(cfg.webSearchEnabled, true);
     assert.equal(applied.length, 1);
     assert.ok(applied[0]!.has("chatflowMaxSteps"));
+  });
+
+  it("assigns monotonic versions, records masked diffs, and rolls back", async () => {
+    const first = await mgr.patch({
+      patch: { chatflowMaxSteps: 64, toolsApiKey: "history-secret" },
+      actor: "alice",
+    });
+    const second = await mgr.patch({
+      patch: { chatflowMaxSteps: 80 },
+      actor: "bob",
+    });
+    assert.equal(first.view.revision, 1);
+    assert.equal(second.view.revision, 2);
+    assert.match(second.view.digest, /^[a-f0-9]{16}$/);
+
+    const history = await mgr.history();
+    assert.deepEqual(history.map((row) => row.revision), [2, 1, 0]);
+    assert.doesNotMatch(JSON.stringify(history), /history-secret/);
+    const secretChange = history
+      .find((row) => row.revision === 1)!
+      .changes.find((change) => change.key === "toolsApiKey")!;
+    assert.equal(secretChange.after, "已设置");
+
+    const rolled = await mgr.rollback(1, "carol");
+    assert.equal(rolled.view.revision, 3);
+    assert.equal(cfg.chatflowMaxSteps, 64);
+    assert.equal(cfg.toolsApiKey, "history-secret");
+    assert.equal((await mgr.history())[0]!.action, "rollback");
+  });
+
+  it("reports API-node convergence independently of worker startup", async () => {
+    mgr.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const admin = await mgr.adminView();
+    assert.equal(admin.fleet.summary.total, 1);
+    assert.equal(admin.fleet.summary.synced, 1);
+    assert.equal(admin.fleet.nodes[0]!.loadedRevision, 0);
+    await mgr.stopAsync();
+    assert.equal(db.zsets.get(K.runtimeSettingsNodes)?.size ?? 0, 0);
   });
 
   it("clamps out-of-range input instead of storing it", async () => {
@@ -284,6 +549,160 @@ describe("RuntimeConfigManager", () => {
     assert.equal(cfg.toolsApiKey, "");
   });
 
+  it("masks platform credentials in the admin view and reports a restart", async () => {
+    const r = await mgr.patch({
+      patch: {
+        llmBaseUrl: "https://llm.example.com/v1/",
+        llmApiKey: "sk-platform-real",
+        llmModel: "example-chat",
+      },
+      actor: "super-admin",
+    });
+    assert.equal(cfg.llmBaseUrl, "https://llm.example.com/v1");
+    assert.equal(cfg.llmApiKey, "sk-platform-real");
+    assert.equal(cfg.llmModel, "example-chat");
+    assert.deepEqual(
+      [...r.restartRequired].sort(),
+      ["llmApiKey", "llmBaseUrl", "llmModel"],
+    );
+    const key = r.view.items.find((i) => i.key === "llmApiKey")!;
+    assert.equal(key.value, SECRET_MASK);
+    assert.equal(key.envDefault, "");
+
+    const stored = db.store.get(K.runtimeSettings) as {
+      values: { llmApiKey: { kind: string; ciphertext: string } };
+    };
+    assert.equal(stored.values.llmApiKey.kind, "encrypted-secret");
+    assert.match(stored.values.llmApiKey.ciphertext, /^v1\./);
+    assert.doesNotMatch(JSON.stringify(stored), /sk-platform-real/);
+
+    // A second node with the same master key can load the encrypted override.
+    const peerCfg = baseConfig({ LLM_API_KEY: "sk-env-fallback" });
+    const peer = new RuntimeConfigManager(db, peerCfg, () => {}, () => {});
+    await peer.init();
+    assert.equal(peerCfg.llmApiKey, "sk-platform-real");
+  });
+
+  it("refuses to persist a new secret without a valid master key", async () => {
+    const localDb = fakeDb();
+    const localCfg = baseConfig({ LLM_PROVIDER_SECRET: "" });
+    const localMgr = new RuntimeConfigManager(
+      localDb,
+      localCfg,
+      () => {},
+      () => {},
+    );
+    await localMgr.init();
+
+    await assert.rejects(
+      () =>
+        localMgr.patch({
+          patch: { llmApiKey: "must-not-be-plaintext" },
+          actor: "t",
+        }),
+      (err: unknown) =>
+        err instanceof RuntimeSettingsSecretError &&
+        err.key === "llmApiKey" &&
+        err.cause === "missing",
+    );
+    assert.equal(localDb.store.has(K.runtimeSettings), false);
+  });
+
+  it("falls back to env when an encrypted secret cannot be decrypted", async () => {
+    await mgr.patch({
+      patch: { llmApiKey: "sk-encrypted-on-node-a" },
+      actor: "node-a",
+    });
+    const peerCfg = baseConfig({
+      LLM_PROVIDER_SECRET: "different-runtime-master-key",
+      LLM_API_KEY: "sk-safe-env-fallback",
+    });
+    const peer = new RuntimeConfigManager(db, peerCfg, () => {}, () => {});
+    await peer.init();
+
+    assert.equal(peerCfg.llmApiKey, "sk-safe-env-fallback");
+    const key = peer.view().items.find((i) => i.key === "llmApiKey")!;
+    assert.equal(key.overridden, true);
+    assert.ok(
+      peer.currentWarnings().some((warning) => warning.includes("无法解密")),
+    );
+  });
+
+  it("rejects an invalid platform URL without persisting it", async () => {
+    await assert.rejects(
+      () =>
+        mgr.patch({
+          patch: { publicBaseUrl: "https://example.com/not-an-origin" },
+          actor: "super-admin",
+        }),
+      (err: unknown) =>
+        err instanceof InvalidRuntimeSettingError &&
+        err.key === "publicBaseUrl",
+    );
+    assert.equal(mgr.view().overriddenCount, 0);
+    assert.equal(db.store.has("wa:settings:runtime"), false);
+  });
+
+  it("rejects a private platform LLM URL unless env explicitly allows it", async () => {
+    await assert.rejects(
+      () =>
+        mgr.patch({
+          patch: { llmBaseUrl: "https://127.0.0.1:8443/v1" },
+          actor: "super-admin",
+        }),
+      (err: unknown) =>
+        err instanceof InvalidRuntimeSettingError &&
+        err.key === "llmBaseUrl" &&
+        err.message.includes("内网"),
+    );
+    assert.equal(db.store.has(K.runtimeSettings), false);
+
+    const privateCfg = baseConfig({ LLM_ALLOW_PRIVATE_NETWORK: "true" });
+    const privateMgr = new RuntimeConfigManager(
+      db,
+      privateCfg,
+      () => {},
+      () => {},
+    );
+    await privateMgr.init();
+    await privateMgr.patch({
+      patch: { llmBaseUrl: "https://127.0.0.1:8443/v1" },
+      actor: "super-admin",
+    });
+    assert.equal(privateCfg.llmBaseUrl, "https://127.0.0.1:8443/v1");
+  });
+
+  it("derives CORS from the effective domain without losing explicit origins", async () => {
+    const localCfg = baseConfig({
+      PUBLIC_BASE_URL: "https://old.example.com",
+      CORS_ORIGINS: "https://extra.example.com",
+    });
+    const localMgr = new RuntimeConfigManager(db, localCfg, () => {}, () => {});
+    await localMgr.init();
+    assert.equal(isCorsOriginAllowed(localCfg, "https://old.example.com"), true);
+    assert.equal(
+      isCorsOriginAllowed(localCfg, "https://extra.example.com"),
+      true,
+    );
+
+    await localMgr.patch({
+      patch: { publicBaseUrl: "https://new.example.com/" },
+      actor: "super-admin",
+    });
+    assert.equal(
+      isCorsOriginAllowed(localCfg, "https://new.example.com"),
+      true,
+    );
+    assert.equal(
+      isCorsOriginAllowed(localCfg, "https://old.example.com"),
+      false,
+    );
+    assert.equal(
+      isCorsOriginAllowed(localCfg, "https://extra.example.com"),
+      true,
+    );
+  });
+
   it("ignores unknown keys", async () => {
     const r = await mgr.patch({
       patch: { redisUrl: "redis://evil", notAKey: 1 },
@@ -332,6 +751,17 @@ describe("RuntimeConfigManager", () => {
     await mgr.patch({ patch: { memoryTopK: 20 }, actor: "b" });
     assert.equal(cfg.chatflowMaxSteps, 40);
     assert.equal(cfg.memoryTopK, 20);
+  });
+
+  it("refuses to write when another node owns the settings lock", async () => {
+    db.strings.set(K.runtimeSettingsLock, "another-node-token");
+    await assert.rejects(
+      () => mgr.patch({ patch: { chatflowMaxSteps: 99 }, actor: "t" }),
+      (err: unknown) => err instanceof RuntimeSettingsBusyError,
+    );
+    assert.equal(db.store.has(K.runtimeSettings), false);
+    assert.equal(cfg.chatflowMaxSteps, 32);
+    assert.equal(db.strings.get(K.runtimeSettingsLock), "another-node-token");
   });
 
   it("concurrent writes on two nodes do not lose each other's edits", async () => {

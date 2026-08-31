@@ -12,9 +12,26 @@ import {
   type WeixinMessage,
 } from "@wechat-ai/ilink";
 import {
+  ackInbound,
   type Db,
+  deadLetterInbound,
+  decryptSecret,
+  encryptSecret,
+  enqueueInbound,
+  ensureInboundConsumerGroup,
+  inboxDepth as durableInboxDepth,
+  inboundPeerCompleted,
   type InboundJob,
+  type InboundStreamDelivery,
+  migrateLegacyInbound,
+  readInbound,
+  reclaimInbound,
+  recordInboundFailure,
+  releaseInboundConsumer,
+  gcInboundConsumers,
+  touchInbound,
   K,
+  claimBotLease,
   claimBotLeases,
   getBotAccount,
   getBotCredentials,
@@ -40,10 +57,12 @@ import {
   DEFAULT_WORKER_WEIGHT_TTL_SEC,
   type WorkerWeight,
   type WorkerMeta,
+  type WorkerLeaseIdentity,
   isWorkerFenced,
   pauseBotPolling,
   publishWorkerWake,
   purgeStaleWorkerFences,
+  reapDeadWorkerRegistration,
   rebuildPollableSet,
   registerWorker,
   releaseBotLease,
@@ -75,7 +94,7 @@ import {
   planInboundMedia,
   unreadableMediaReply,
 } from "./inbound-media.js";
-import { RateLimiter } from "./rate-limit.js";
+import { DistributedRateLimiter, RateLimiter } from "./rate-limit.js";
 import {
   ProactiveScheduler,
   type ProactiveSchedulerOptions,
@@ -130,17 +149,20 @@ export interface BroadcastWorkerConfig {
 /**
  * Inbound job plus the attachment coordinates for this message.
  *
- * `mediaRefs` is deliberately NOT on the shared `InboundJob` type: that one has
- * a Redis serializer in worker-fleet.ts, and these refs carry the CDN AES key —
- * anything holding them must stay in this process's memory.
+ * Plain `mediaRefs` deliberately stay process-local because they carry CDN AES
+ * keys. The durable job contains only `sealedMediaRefs` ciphertext.
  */
 type LocalInboundJob = InboundJob & {
   mediaRefs?: InboundMediaRef[];
 };
 
+type ClaimedInboundJob = InboundStreamDelivery<LocalInboundJob>;
+
 export interface WorkerOptions {
   db: Db;
   chat: ChatService;
+  rateLimiter?: DistributedRateLimiter;
+  rateLimitEnabled?: boolean;
   peerRatePerMinute?: number;
   /** Cap concurrent long-poll loops in this process */
   maxBotsPerWorker?: number;
@@ -156,8 +178,16 @@ export interface WorkerOptions {
   workerWeightTtlSec?: number;
   /** Concurrent reply consumers (LLM + send) */
   replyConcurrency?: number;
-  /** Max in-process inbox depth before drop */
+  /** Max outstanding Redis Stream depth before rejecting new jobs. */
   inboxMaxLen?: number;
+  /** Pending Stream entry idle time before crash recovery claims it. */
+  inboxClaimIdleSec?: number;
+  /** Max at-least-once deliveries before dead-lettering. */
+  inboxMaxDeliveries?: number;
+  inboxDeadLetterMaxLen?: number;
+  inboxShutdownGraceSec?: number;
+  /** Env-only AES key used to keep media CDN keys encrypted in Redis. */
+  inboxPayloadSecret?: string;
   /** multi-bubble human-like reply */
   splitReply?: boolean;
   maxReplyChunks?: number;
@@ -197,6 +227,8 @@ export interface WorkerOptions {
   otaEnabled?: boolean;
   otaAllowInstall?: boolean;
   otaStagingDir?: string;
+  otaSigningPublicKey?: string;
+  otaRequireSignature?: boolean;
   log?: (msg: string, extra?: unknown) => void;
 }
 
@@ -214,7 +246,10 @@ export interface WorkerRuntimeStats {
   maxBots: number;
   atCapacity: boolean;
   inboxDepth: number;
+  /** Entries already claimed by this process and waiting/running locally. */
+  inboxClaimedLocal: number;
   inboxMaxLen: number;
+  inboxDeadLetterDepth: number;
   inboxPeak: number;
   inboxDropped: number;
   jobsProcessed: number;
@@ -248,6 +283,8 @@ export interface WorkerRuntimeStats {
 export class BotWorkerManager {
   private stopped = false;
   private readonly workerId: string;
+  private readonly leaseOwner: WorkerLeaseIdentity;
+  private readonly inboxConsumerName: string;
   // Admin-editable at runtime (see applyRuntimeConfig). Every one of these is
   // read per-call, so plain assignment is enough — except leaseRenewSec, which
   // also sizes the reconcile setInterval and re-arms it.
@@ -261,6 +298,10 @@ export class BotWorkerManager {
   /** Restart-only: the consumer pool is sized once in start() and cannot shrink. */
   private readonly replyConcurrency: number;
   private inboxMaxLen: number;
+  private inboxClaimIdleSec: number;
+  private inboxMaxDeliveries: number;
+  private inboxDeadLetterMaxLen: number;
+  private inboxShutdownGraceSec: number;
   private readonly startedAt: string;
   private lastRebalanceAt = 0;
   /** Admin fence: do not claim/renew/register until cleared */
@@ -291,11 +332,16 @@ export class BotWorkerManager {
   private loops = new Map<string, Promise<void>>();
   /** Bumped on stop/rebind so stale loops exit even if Map key was reused. */
   private loopGen = new Map<string, number>();
+  /** Compatibility fallback for isolated tests; production uses Redis Lua. */
   private peerLimiter: RateLimiter;
 
-  /** In-process job queue (same container; no extra Redis BLPOP connection). */
-  private inbox: LocalInboundJob[] = [];
+  /** Small local dispatch buffer; Redis Stream remains the durable source. */
+  private inbox: ClaimedInboundJob[] = [];
   private inboxWaiters: Array<() => void> = [];
+  /** One blocking Stream reader per process, shared by all reply consumers. */
+  private inboxReader: ReturnType<Db["redis"]["duplicate"]> | null = null;
+  private inboxPump: Promise<void> | null = null;
+  private nextInboxConsumerGcAt = 0;
   /** Serialize replies per bot:peer so bubbles stay ordered. */
   private peerChains = new Map<string, Promise<void>>();
 
@@ -339,6 +385,8 @@ export class BotWorkerManager {
     this.workerId =
       process.env.WORKER_ID?.trim() ||
       `w_${osHostname().slice(0, 24)}_${process.pid}_${randomUUID().slice(0, 8)}`;
+    this.leaseOwner = { workerId: this.workerId, token: randomUUID() };
+    this.inboxConsumerName = `${this.workerId}:${this.leaseOwner.token.slice(0, 12)}`;
     this.maxBots = Math.max(1, opts.maxBotsPerWorker ?? 500);
     this.leaseTtlSec = Math.max(15, opts.leaseTtlSec ?? 45);
     this.leaseRenewSec = Math.max(5, opts.leaseRenewSec ?? 15);
@@ -352,6 +400,16 @@ export class BotWorkerManager {
     );
     this.replyConcurrency = Math.max(1, opts.replyConcurrency ?? 16);
     this.inboxMaxLen = Math.max(100, opts.inboxMaxLen ?? 20_000);
+    this.inboxClaimIdleSec = Math.max(30, opts.inboxClaimIdleSec ?? 600);
+    this.inboxMaxDeliveries = Math.max(1, opts.inboxMaxDeliveries ?? 5);
+    this.inboxDeadLetterMaxLen = Math.max(
+      100,
+      opts.inboxDeadLetterMaxLen ?? 5_000,
+    );
+    this.inboxShutdownGraceSec = Math.max(
+      1,
+      opts.inboxShutdownGraceSec ?? 20,
+    );
     this.startedAt = new Date().toISOString();
     this.peerLimiter = new RateLimiter(opts.peerRatePerMinute ?? 20, 60_000);
     this.p2pEnabled = opts.p2pEnabled !== false;
@@ -390,6 +448,7 @@ export class BotWorkerManager {
     visionMaxImages?: number;
     inboundMediaMaxBytes?: number;
     voiceTranscriptEnabled?: boolean;
+    rateLimitEnabled?: boolean;
     splitReply?: boolean;
     replyDelay?: HumanDelayOptions;
     peerRatePerMinute?: number;
@@ -402,6 +461,10 @@ export class BotWorkerManager {
     rebalanceMaxPerTick?: number;
     workerWeightTtlSec?: number;
     inboxMaxLen?: number;
+    inboxClaimIdleSec?: number;
+    inboxMaxDeliveries?: number;
+    inboxDeadLetterMaxLen?: number;
+    inboxShutdownGraceSec?: number;
     proactive?: ProactiveWorkerConfig;
     broadcast?: BroadcastWorkerConfig;
     p2pEnabled?: boolean;
@@ -434,6 +497,9 @@ export class BotWorkerManager {
     if (patch.voiceTranscriptEnabled !== undefined) {
       this.opts.voiceTranscriptEnabled = patch.voiceTranscriptEnabled;
     }
+    if (patch.rateLimitEnabled !== undefined) {
+      this.opts.rateLimitEnabled = patch.rateLimitEnabled;
+    }
     if (patch.splitReply !== undefined) this.opts.splitReply = patch.splitReply;
     if (patch.replyDelay !== undefined) this.opts.replyDelay = patch.replyDelay;
     if (patch.nodeLabel !== undefined) this.opts.nodeLabel = patch.nodeLabel;
@@ -447,6 +513,7 @@ export class BotWorkerManager {
     }
 
     if (patch.peerRatePerMinute !== undefined) {
+      this.opts.peerRatePerMinute = patch.peerRatePerMinute;
       this.peerLimiter.setLimits(patch.peerRatePerMinute, 60_000);
     }
     if (patch.maxBotsPerWorker !== undefined) {
@@ -472,6 +539,21 @@ export class BotWorkerManager {
     }
     if (patch.inboxMaxLen !== undefined) {
       this.inboxMaxLen = Math.max(100, patch.inboxMaxLen);
+    }
+    if (patch.inboxClaimIdleSec !== undefined) {
+      this.inboxClaimIdleSec = Math.max(30, patch.inboxClaimIdleSec);
+    }
+    if (patch.inboxMaxDeliveries !== undefined) {
+      this.inboxMaxDeliveries = Math.max(1, patch.inboxMaxDeliveries);
+    }
+    if (patch.inboxDeadLetterMaxLen !== undefined) {
+      this.inboxDeadLetterMaxLen = Math.max(
+        100,
+        patch.inboxDeadLetterMaxLen,
+      );
+    }
+    if (patch.inboxShutdownGraceSec !== undefined) {
+      this.inboxShutdownGraceSec = Math.max(1, patch.inboxShutdownGraceSec);
     }
 
     // The reconcile timer's period is baked into setInterval — re-arm it.
@@ -560,6 +642,8 @@ export class BotWorkerManager {
   async getStats(): Promise<WorkerRuntimeStats> {
     let pollable = 0;
     let leasedFleet = this.loops.size;
+    let streamDepth = this.inbox.length;
+    let deadLetterDepth = 0;
     try {
       pollable = (await listPollableBotIds(this.opts.db)).length;
     } catch {
@@ -570,6 +654,15 @@ export class BotWorkerManager {
       if (fleet.length) leasedFleet = fleet.length;
     } catch {
       /* */
+    }
+    try {
+      [streamDepth, deadLetterDepth] = await Promise.all([
+        durableInboxDepth(this.opts.db),
+        this.opts.db.redis.xlen(K.inboxDeadLetter),
+      ]);
+      this.inboxPeak = Math.max(this.inboxPeak, streamDepth);
+    } catch {
+      /* retain local fallback */
     }
     const leasedLocal = this.loops.size;
     const atCapacity =
@@ -584,8 +677,10 @@ export class BotWorkerManager {
       pollable,
       maxBots: this.maxBots,
       atCapacity,
-      inboxDepth: this.inbox.length,
+      inboxDepth: streamDepth,
+      inboxClaimedLocal: this.inbox.length + this.peerChains.size,
       inboxMaxLen: this.inboxMaxLen,
+      inboxDeadLetterDepth: deadLetterDepth,
       inboxPeak: this.inboxPeak,
       inboxDropped: this.inboxDropped,
       jobsProcessed: this.jobsProcessed,
@@ -605,7 +700,8 @@ export class BotWorkerManager {
 
   /**
    * Fleet-wide stats for admin Workers page (all nodes' leases + capacity).
-   * Inbox/job counters remain this process (HTTP hit node) — see scope.
+   * Inbox/DLQ depth is shared Redis state; processed/failed counters remain
+   * this process (the HTTP-hit node) — see scope.
    */
   async getFleetStats(): Promise<WorkerRuntimeStats> {
     const local = await this.getStats();
@@ -655,6 +751,7 @@ export class BotWorkerManager {
     for (let i = 0; i < this.replyConcurrency; i++) {
       this.replyWorkers.push(this.runReplyConsumer(i));
     }
+    this.startInboxPump();
     this.leaseTimer = setInterval(() => {
       void this.reconcileLeases().catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
@@ -709,8 +806,7 @@ export class BotWorkerManager {
       if (id === this.workerId) continue;
       const alive = await this.opts.db.redis.exists(K.workerMeta(id));
       if (!alive) {
-        await unregisterWorker(this.opts.db, id);
-        reaped++;
+        if (await reapDeadWorkerRegistration(this.opts.db, id)) reaped++;
       }
     }
     if (reaped) {
@@ -772,7 +868,7 @@ export class BotWorkerManager {
   stopBot(botId: string): void {
     void pauseBotPolling(this.opts.db, botId).catch(() => undefined);
     this.dropLocalLoop(botId);
-    void releaseBotLease(this.opts.db, this.workerId, botId).catch(
+    void releaseBotLease(this.opts.db, this.leaseOwner, botId).catch(
       () => undefined,
     );
     this.clients.delete(botId);
@@ -951,15 +1047,17 @@ export class BotWorkerManager {
   ): Promise<void> {
     const key = `${botId}:${peerId}`;
     const prev = this.peerChains.get(key) ?? Promise.resolve();
-    const next = prev.then(fn).catch((err) => {
+    // A failed earlier task must not poison the peer forever, but the current
+    // caller must still observe its own failure so Stream ACK is withheld.
+    const next = prev.catch(() => undefined).then(fn);
+    this.peerChains.set(key, next);
+    void next.catch((err) => {
       this.opts.log?.(
         `[worker] peer chain error: ${
           err instanceof Error ? err.message : String(err)
         }`,
       );
-    });
-    this.peerChains.set(key, next);
-    void next.finally(() => {
+    }).finally(() => {
       if (this.peerChains.get(key) === next) this.peerChains.delete(key);
     });
     return next;
@@ -977,6 +1075,10 @@ export class BotWorkerManager {
     this.broadcast?.stop();
     this.broadcast = null;
     this.stopWakeSubscriber();
+    if (this.inboxReader) {
+      this.inboxReader.disconnect();
+      this.inboxReader = null;
+    }
     if (this.leaseTimer) {
       clearInterval(this.leaseTimer);
       this.leaseTimer = null;
@@ -991,7 +1093,7 @@ export class BotWorkerManager {
     this.inboxWaiters = [];
     this.unregisterPromise = unregisterWorker(
       this.opts.db,
-      this.workerId,
+      this.leaseOwner,
     ).catch(() => undefined);
     void this.unregisterPromise;
   }
@@ -1003,13 +1105,54 @@ export class BotWorkerManager {
    * SIGTERM races the exit and other nodes wait out LEASE_TTL_SEC before
    * re-claiming this node's bots.
    */
-  async stopAsync(timeoutMs = 5000): Promise<void> {
+  async stopAsync(
+    timeoutMs = this.inboxShutdownGraceSec * 1_000,
+  ): Promise<void> {
     this.stop();
-    if (!this.unregisterPromise) return;
-    await Promise.race([
-      this.unregisterPromise,
-      new Promise<void>((r) => setTimeout(r, timeoutMs).unref?.()),
+    const waitMs = Math.max(1, timeoutMs);
+    const consumersDone = Promise.allSettled([...this.replyWorkers]).then(
+      () => true,
+    );
+    const drained = await Promise.race([
+      consumersDone,
+      new Promise<false>((resolve) => {
+        const timer = setTimeout(() => resolve(false), waitMs);
+        timer.unref?.();
+      }),
     ]);
+
+    // Local dispatch entries and timed-out handlers are already in the PEL.
+    // Age all entries still owned by this process so another online node's
+    // next XAUTOCLAIM can recover them immediately instead of waiting 10 min.
+    try {
+      const released = await releaseInboundConsumer(
+        this.opts.db,
+        this.inboxConsumerName,
+        this.inboxClaimIdleSec * 1_000,
+      );
+      if (released || !drained) {
+        this.opts.log?.(
+          `[worker] shutdown inbox drained=${drained} released=${released}`,
+        );
+      }
+    } catch (err) {
+      this.opts.log?.(
+        `[worker] shutdown inbox handoff failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+    this.inbox = [];
+
+    if (this.unregisterPromise) {
+      await Promise.race([
+        this.unregisterPromise,
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, Math.min(5_000, waitMs));
+          timer.unref?.();
+        }),
+      ]);
+    }
   }
 
   /** Subscribe to fleet wake channel so new bots attach without waiting full lease tick. */
@@ -1097,15 +1240,13 @@ export class BotWorkerManager {
         return;
       }
 
-      const ok = await this.opts.db.redis.set(
-        K.botLease(botId),
-        this.workerId,
-        "EX",
+      const ok = await claimBotLease(
+        this.opts.db,
+        this.leaseOwner,
+        botId,
         this.leaseTtlSec,
-        "NX",
       );
-      if (ok === "OK") {
-        await this.opts.db.redis.sadd(K.workerBots(this.workerId), botId);
+      if (ok) {
         this.startLoop(botId);
       }
       // Fill remaining slots if any — but never past this node's weighted
@@ -1117,7 +1258,7 @@ export class BotWorkerManager {
       if (slots > 0) {
         const claimed = await claimBotLeases(
           this.opts.db,
-          this.workerId,
+          this.leaseOwner,
           slots,
           this.leaseTtlSec,
         );
@@ -1161,6 +1302,7 @@ export class BotWorkerManager {
     if (this.fenced || this.stopped) return;
     const meta: {
       id: string;
+      instanceToken: string;
       hostname: string;
       pid: number;
       maxBots: number;
@@ -1174,6 +1316,7 @@ export class BotWorkerManager {
       weight?: number;
     } = {
       id: this.workerId,
+      instanceToken: this.leaseOwner.token,
       hostname: osHostname(),
       pid: process.pid,
       maxBots: this.maxBots,
@@ -1355,7 +1498,7 @@ export class BotWorkerManager {
       const owned = [...this.loops.keys()];
       if (owned.length) {
         try {
-          await releaseOwnedLeasesBatch(this.opts.db, this.workerId, owned);
+          await releaseOwnedLeasesBatch(this.opts.db, this.leaseOwner, owned);
         } catch {
           /* best effort */
         }
@@ -1365,7 +1508,7 @@ export class BotWorkerManager {
         }
       }
       try {
-        await unregisterWorker(this.opts.db, this.workerId);
+        await unregisterWorker(this.opts.db, this.leaseOwner);
       } catch {
         /* */
       }
@@ -1409,7 +1552,7 @@ export class BotWorkerManager {
     const owned = [...this.loops.keys()];
     const { renewed, lost } = await renewOwnedLeases(
       this.opts.db,
-      this.workerId,
+      this.leaseOwner,
       owned,
       this.leaseTtlSec,
     );
@@ -1451,7 +1594,7 @@ export class BotWorkerManager {
     if (slots > 0) {
       const claimed = await claimBotLeases(
         this.opts.db,
-        this.workerId,
+        this.leaseOwner,
         slots,
         this.leaseTtlSec,
       );
@@ -1557,24 +1700,24 @@ export class BotWorkerManager {
         appVersion: this.opts.appVersion?.trim() || "0.0.0",
         stagingDir: this.opts.otaStagingDir || ".wa-update-staging",
         allowInstall: this.opts.otaAllowInstall !== false,
+        signingPublicKey: this.opts.otaSigningPublicKey,
+        requireSignature: this.opts.otaRequireSignature === true,
         log: this.opts.log,
         beforeRestart: async () => {
           // Drain fleet membership so peers pick up bots quickly
-          this.stopped = true;
-          this.runtimeActive = false;
           try {
             const owned = [...this.loops.keys()];
             if (owned.length) {
               await releaseOwnedLeasesBatch(
                 this.opts.db,
-                this.workerId,
+                this.leaseOwner,
                 owned,
               );
             }
           } catch {
             /* */
           }
-          this.stop();
+          await this.stopAsync();
         },
       });
       if (result === "applied") {
@@ -1681,7 +1824,7 @@ export class BotWorkerManager {
     const candidates = owned.slice(0, shed);
     const released = await releaseOwnedLeasesBatch(
       this.opts.db,
-      this.workerId,
+      this.leaseOwner,
       candidates,
     );
     for (const botId of released) {
@@ -1749,13 +1892,13 @@ export class BotWorkerManager {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       this.opts.log?.(`[worker] bootstrap failed bot=${botId}: ${message}`);
-      await releaseBotLease(this.opts.db, this.workerId, botId).catch(() => {});
+      await releaseBotLease(this.opts.db, this.leaseOwner, botId).catch(() => {});
       return;
     }
 
     if (!bot || !alive()) {
       this.opts.log?.(`[worker] bot not found: ${botId}`);
-      await releaseBotLease(this.opts.db, this.workerId, botId).catch(() => {});
+      await releaseBotLease(this.opts.db, this.leaseOwner, botId).catch(() => {});
       return;
     }
 
@@ -1763,7 +1906,7 @@ export class BotWorkerManager {
       this.opts.log?.(
         `[worker] missing token for ${botId} (Redis empty — 用户中心 → 重新扫码绑定)`,
       );
-      await releaseBotLease(this.opts.db, this.workerId, botId).catch(() => {});
+      await releaseBotLease(this.opts.db, this.leaseOwner, botId).catch(() => {});
       return;
     }
     if (!alive()) return;
@@ -1789,7 +1932,7 @@ export class BotWorkerManager {
           const live = await getBotAccount(this.opts.db, botId);
           if (!live || live.status !== "active") {
             this.opts.log?.(`[worker] bot inactive/removed, stop ${botId}`);
-            await releaseBotLease(this.opts.db, this.workerId, botId);
+            await releaseBotLease(this.opts.db, this.leaseOwner, botId);
             return;
           }
         }
@@ -1833,7 +1976,7 @@ export class BotWorkerManager {
           });
           if (err.ret === -14 || err.errcode === -14) {
             this.opts.log?.(`[worker] session expired, stop bot=${botId}`);
-            await releaseBotLease(this.opts.db, this.workerId, botId);
+            await releaseBotLease(this.opts.db, this.leaseOwner, botId);
             return;
           }
         } else {
@@ -1972,13 +2115,49 @@ export class BotWorkerManager {
       return;
     }
 
-    // Typing ASAP; reply path may be delayed by queue. First call per peer also
-    // fetches the typing_ticket, which is then cached for ~20h.
-    void client
-      .startTyping({ toUserId: peerId, contextToken })
-      .catch(() => undefined);
+    let sealedMediaRefs: string | undefined;
+    if (mediaRefs.length) {
+      try {
+        sealedMediaRefs = encryptSecret(
+          JSON.stringify(mediaRefs),
+          this.opts.inboxPayloadSecret ?? "",
+        );
+      } catch (err) {
+        await this.releaseInboundClaim(dedupKey);
+        this.opts.log?.(
+          `[worker] cannot seal inbound media bot=${botId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        return;
+      }
+    }
 
-    if (this.inbox.length >= this.inboxMaxLen) {
+    const job: LocalInboundJob = {
+      id: `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
+      botId,
+      peerId,
+      contextToken,
+      text: trimmed,
+      mediaOnly,
+      enqueuedAt: new Date().toISOString(),
+      ...(sealedMediaRefs ? { sealedMediaRefs } : {}),
+    };
+
+    let queued = false;
+    try {
+      queued = await enqueueInbound(this.opts.db, job, this.inboxMaxLen);
+    } catch (err) {
+      await this.releaseInboundClaim(dedupKey);
+      this.opts.log?.(
+        `[worker] durable inbox enqueue failed bot=${botId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return;
+    }
+    if (!queued) {
+      await this.releaseInboundClaim(dedupKey);
       this.inboxDropped++;
       this.lastInboxDropAt = new Date().toISOString();
       this.opts.log?.(
@@ -1999,16 +2178,11 @@ export class BotWorkerManager {
       return;
     }
 
-    const job: LocalInboundJob = {
-      id: `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
-      botId,
-      peerId,
-      contextToken,
-      text: trimmed,
-      mediaOnly,
-      enqueuedAt: new Date().toISOString(),
-      ...(mediaRefs.length ? { mediaRefs } : {}),
-    };
+    // Typing only after the durable append succeeds; a full/unavailable queue
+    // must not leave the peer staring at an orphaned typing indicator.
+    void client
+      .startTyping({ toUserId: peerId, contextToken })
+      .catch(() => undefined);
     emitActivity({
       type: "message.in",
       source: this.workerId,
@@ -2023,17 +2197,202 @@ export class BotWorkerManager {
         mediaOnly: !!mediaOnly,
       }),
     });
-    this.inbox.push(job);
-    if (this.inbox.length > this.inboxPeak) {
-      this.inboxPeak = this.inbox.length;
-    }
-    const w = this.inboxWaiters.shift();
-    if (w) w();
+  }
+
+  private async releaseInboundClaim(dedupKey: string): Promise<void> {
+    this.inboundSeen.delete(dedupKey);
+    await this.opts.db.redis.del(K.inboundSeen(dedupKey)).catch(() => 0);
   }
 
   // ── Reply ────────────────────────────────────────────
 
-  private waitForJob(timeoutMs: number): Promise<LocalInboundJob | null> {
+  private startInboxPump(): void {
+    if (this.inboxPump) return;
+    const reader = this.opts.db.redis.duplicate();
+    this.inboxReader = reader;
+    reader.on("error", (err: Error) => {
+      if (!this.stopped && process.env.LOG_LEVEL === "debug") {
+        this.opts.log?.(`[worker] inbox stream reader error: ${err.message}`);
+      }
+    });
+    this.inboxPump = this.runInboxPump(reader).finally(() => {
+      if (this.inboxReader === reader) this.inboxReader = null;
+      this.inboxPump = null;
+    });
+  }
+
+  private async runInboxPump(
+    reader: ReturnType<Db["redis"]["duplicate"]>,
+  ): Promise<void> {
+    const consumer = this.inboxConsumerName;
+    let initialized = false;
+    let nextClaimAt = 0;
+    let legacyPending = false;
+    let nextLegacyMigrationAt = 0;
+
+    while (!this.stopped) {
+      try {
+        if (!initialized) {
+          await ensureInboundConsumerGroup(this.opts.db);
+          let migrated = 0;
+          for (;;) {
+            const moved = await migrateLegacyInbound(
+              this.opts.db,
+              this.inboxMaxLen,
+              500,
+            );
+            migrated += moved;
+            if (moved < 500) break;
+          }
+          if (migrated) {
+            this.opts.log?.(
+              `[worker] migrated ${migrated} legacy LIST inbox job(s) to Redis Stream`,
+            );
+          }
+          legacyPending = (await this.opts.db.redis.llen(K.inbox)) > 0;
+          initialized = true;
+          nextClaimAt = 0;
+        }
+
+        if (legacyPending && Date.now() >= nextLegacyMigrationAt) {
+          const moved = await migrateLegacyInbound(
+            this.opts.db,
+            this.inboxMaxLen,
+            500,
+          );
+          legacyPending = (await this.opts.db.redis.llen(K.inbox)) > 0;
+          nextLegacyMigrationAt = Date.now() + (moved > 0 ? 100 : 5_000);
+        }
+
+        if (Date.now() >= this.nextInboxConsumerGcAt) {
+          const removed = await gcInboundConsumers(
+            this.opts.db,
+            this.inboxConsumerName,
+            Math.max(60_000, this.inboxClaimIdleSec * 2_000),
+          );
+          if (removed.length) {
+            this.opts.log?.(
+              `[worker] removed ${removed.length} idle inbox consumer record(s)`,
+            );
+          }
+          this.nextInboxConsumerGcAt = Date.now() + 5 * 60_000;
+        }
+
+        const available = Math.max(
+          0,
+          this.replyConcurrency - this.peerChains.size - this.inbox.length,
+        );
+        if (available === 0) {
+          await sleep(50);
+          continue;
+        }
+
+        let deliveries: InboundStreamDelivery[] = [];
+        const now = Date.now();
+        if (now >= nextClaimAt) {
+          deliveries = await reclaimInbound(
+            this.opts.db,
+            reader,
+            consumer,
+            this.inboxClaimIdleSec * 1_000,
+            available,
+          );
+          const claimEveryMs = Math.min(
+            30_000,
+            Math.max(5_000, (this.inboxClaimIdleSec * 1_000) / 2),
+          );
+          nextClaimAt =
+            deliveries.length >= available ? 0 : now + claimEveryMs;
+        }
+        if (deliveries.length === 0) {
+          deliveries = await readInbound(this.opts.db, reader, consumer, {
+            count: available,
+            blockMs: 2_000,
+          });
+        }
+        await this.dispatchStreamDeliveries(deliveries);
+      } catch (err) {
+        if (this.stopped) break;
+        initialized = false;
+        const message = err instanceof Error ? err.message : String(err);
+        this.opts.log?.(`[worker] inbox stream pump retry: ${message}`);
+        await sleep(1_000);
+      }
+    }
+  }
+
+  private async dispatchStreamDeliveries(
+    deliveries: InboundStreamDelivery[],
+  ): Promise<void> {
+    for (const delivery of deliveries) {
+      if (this.stopped) return;
+      if (!delivery.job) {
+        await deadLetterInbound(
+          this.opts.db,
+          delivery,
+          "invalid inbound job JSON",
+          this.inboxDeadLetterMaxLen,
+        );
+        continue;
+      }
+      if (delivery.deliveries > this.inboxMaxDeliveries) {
+        const lastError =
+          (await this.opts.db.redis
+            .hget(K.inboxErrors, delivery.streamId)
+            .catch(() => null)) ?? "delivery budget exhausted";
+        await deadLetterInbound(
+          this.opts.db,
+          delivery,
+          lastError,
+          this.inboxDeadLetterMaxLen,
+        );
+        emitActivity({
+          type: "worker.dead_letter",
+          level: "error",
+          source: this.workerId,
+          summary: `dead letter stream=${delivery.streamId} deliveries=${delivery.deliveries}`,
+          data: {
+            streamId: delivery.streamId,
+            jobId: delivery.job.id,
+            botId: delivery.job.botId,
+            peerId: delivery.job.peerId,
+            deliveries: delivery.deliveries,
+            error: lastError,
+          },
+        });
+        continue;
+      }
+
+      const job = delivery.job as LocalInboundJob;
+      if (job.sealedMediaRefs) {
+        try {
+          const decoded = JSON.parse(
+            decryptSecret(
+              job.sealedMediaRefs,
+              this.opts.inboxPayloadSecret ?? "",
+            ),
+          ) as unknown;
+          if (!Array.isArray(decoded)) throw new Error("media refs not array");
+          job.mediaRefs = decoded as InboundMediaRef[];
+        } catch (err) {
+          await deadLetterInbound(
+            this.opts.db,
+            delivery,
+            `cannot decrypt media refs: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+            this.inboxDeadLetterMaxLen,
+          );
+          continue;
+        }
+      }
+      this.inbox.push({ ...delivery, job });
+      const waiter = this.inboxWaiters.shift();
+      if (waiter) waiter();
+    }
+  }
+
+  private waitForJob(timeoutMs: number): Promise<ClaimedInboundJob | null> {
     if (this.inbox.length > 0) return Promise.resolve(this.inbox.shift()!);
     if (this.stopped) return Promise.resolve(null);
 
@@ -2058,13 +2417,88 @@ export class BotWorkerManager {
 
   private async runReplyConsumer(idx: number): Promise<void> {
     while (!this.stopped) {
-      const job = await this.waitForJob(2000);
-      if (!job) continue;
-      await this.enqueuePeerChain(job.botId, job.peerId, () =>
-        this.handleJob(job),
-      );
+      const delivery = await this.waitForJob(2000);
+      if (!delivery?.job) continue;
+      const job = delivery.job;
+      try {
+        await this.withInboundHeartbeat(delivery, async () => {
+          await this.waitForPeerTurn(job);
+          await this.enqueuePeerChain(job.botId, job.peerId, () =>
+            this.handleJob(job),
+          );
+        });
+        const acked = await ackInbound(
+          this.opts.db,
+          delivery,
+          this.inboxConsumerName,
+        );
+        if (!acked) throw new Error("inbound delivery ownership lost before ACK");
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await recordInboundFailure(
+          this.opts.db,
+          delivery.streamId,
+          message,
+        ).catch(() => undefined);
+        this.opts.log?.(
+          `[worker] stream job pending retry id=${delivery.streamId} delivery=${delivery.deliveries}: ${message}`,
+        );
+      }
     }
     void idx;
+  }
+
+  private async withInboundHeartbeat(
+    delivery: ClaimedInboundJob,
+    fn: () => Promise<void>,
+  ): Promise<void> {
+    const everyMs = Math.min(
+      30_000,
+      Math.max(5_000, (this.inboxClaimIdleSec * 1_000) / 3),
+    );
+    let touchInFlight = false;
+    let ownershipLost = false;
+    const timer = setInterval(() => {
+      if (touchInFlight || this.stopped) return;
+      touchInFlight = true;
+      void touchInbound(
+        this.opts.db,
+        this.inboxConsumerName,
+        delivery.streamId,
+      )
+        .then((owned) => {
+          if (!owned) ownershipLost = true;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          touchInFlight = false;
+        });
+    }, everyMs);
+    timer.unref?.();
+    try {
+      await fn();
+      if (ownershipLost) {
+        throw new Error("inbound delivery ownership lost during processing");
+      }
+    } finally {
+      clearInterval(timer);
+    }
+  }
+
+  /** Preserve per-peer reply order even when adjacent jobs land on replicas. */
+  private async waitForPeerTurn(job: LocalInboundJob): Promise<void> {
+    const sequence = job.peerSequence;
+    if (sequence === undefined || sequence <= 1) return;
+    while (!this.stopped) {
+      const completed = await inboundPeerCompleted(
+        this.opts.db,
+        job.botId,
+        job.peerId,
+      );
+      if (completed >= sequence - 1) return;
+      await sleep(100);
+    }
+    throw new Error("worker stopped while waiting for peer sequence");
   }
 
   /**
@@ -2075,9 +2509,19 @@ export class BotWorkerManager {
    * the peer would keep seeing "对方正在输入中" until the server timed it out.
    */
   private async handleJob(job: LocalInboundJob): Promise<void> {
-    const client = this.clients.get(job.botId);
+    let client = this.clients.get(job.botId);
     try {
-      await this.handleJobInner(job);
+      if (!client) {
+        const creds = await getBotCredentials(this.opts.db, job.botId);
+        if (!creds?.botToken) {
+          throw new Error(`no credentials for bot=${job.botId}`);
+        }
+        client = new ILinkClient({
+          botToken: creds.botToken,
+          baseUrl: creds.baseUrl ?? undefined,
+        });
+      }
+      await this.handleJobInner(job, client);
     } finally {
       if (client) {
         await client
@@ -2090,23 +2534,11 @@ export class BotWorkerManager {
     }
   }
 
-  private async handleJobInner(job: LocalInboundJob): Promise<void> {
+  private async handleJobInner(
+    job: LocalInboundJob,
+    client: ILinkClient,
+  ): Promise<void> {
     const t0 = Date.now();
-    const client = this.clients.get(job.botId);
-    if (!client) {
-      this.jobsFailed++;
-      this.opts.log?.(
-        `[worker] no client for bot=${job.botId}, drop job ${job.id}`,
-      );
-      emitActivity({
-        type: "worker.fail",
-        level: "error",
-        source: this.workerId,
-        summary: `no client bot=${job.botId} job=${job.id}`,
-        data: { botId: job.botId, peerId: job.peerId, jobId: job.id },
-      });
-      return;
-    }
 
     // Always refresh context_token so later P2P / proactive push can reach this peer
     try {
@@ -2121,9 +2553,27 @@ export class BotWorkerManager {
     }
 
     const rateKey = `${job.botId}:${job.peerId}`;
-    if (!this.peerLimiter.tryTake(rateKey)) {
+    const rateDecision =
+      this.opts.rateLimitEnabled === false
+        ? { allowed: true, source: "disabled" as const }
+        : this.opts.rateLimiter
+          ? await this.opts.rateLimiter.take({
+              scope: "wechat_peer",
+              subjects: [`bot-peer:${rateKey}`],
+              limit: this.opts.peerRatePerMinute ?? 20,
+              windowMs: 60_000,
+              failureMode: "closed",
+            })
+          : {
+              allowed: this.peerLimiter.tryTake(rateKey),
+              source: "local_fallback" as const,
+            };
+    if (!rateDecision.allowed) {
       try {
-        const rateText = "你发得太快啦，请稍等一会儿再聊～";
+        const rateText =
+          rateDecision.source === "unavailable"
+            ? "服务暂时繁忙，请稍后再试～"
+            : "你发得太快啦，请稍等一会儿再聊～";
         await client.sendText({
           toUserId: job.peerId,
           text: rateText,
@@ -2139,13 +2589,18 @@ export class BotWorkerManager {
             botId: job.botId,
             peerId: job.peerId,
             role: "system",
-            reason: "rate_limit",
+            reason:
+              rateDecision.source === "unavailable"
+                ? "rate_limit_unavailable"
+                : "rate_limit",
+            rateLimitSource: rateDecision.source,
             jobId: job.id,
             ms: Date.now() - t0,
           }),
         });
-      } catch {
+      } catch (err) {
         this.jobsFailed++;
+        throw err;
       }
       return;
     }
@@ -2229,8 +2684,9 @@ export class BotWorkerManager {
           contextToken: job.contextToken,
         });
         this.jobsProcessed++;
-      } catch {
+      } catch (err) {
         this.jobsFailed++;
+        throw err;
       }
       return;
     }
@@ -2380,15 +2836,7 @@ export class BotWorkerManager {
           ms: Date.now() - t0,
         },
       });
-      try {
-        await client.sendText({
-          toUserId: job.peerId,
-          text: "抱歉，我这边刚才出了点问题，请稍后再试。",
-          contextToken: job.contextToken,
-        });
-      } catch {
-        /* ignore */
-      }
+      throw err;
     }
   }
 

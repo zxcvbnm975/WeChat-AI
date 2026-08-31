@@ -1,0 +1,119 @@
+groups:
+  - name: wechat-ai
+    rules:
+      - alert: WeChatAiTargetDown
+        expr: up{job="wechat-ai"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: WeChat-AI metrics target is unreachable
+          description: Prometheus has been unable to scrape this API node for 2 minutes.
+
+      - alert: WeChatAiNotReady
+        expr: wechat_ai_health_ready == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: WeChat-AI API node is not ready
+          description: A required dependency such as Redis or the required tools gateway is unavailable.
+
+      - alert: WeChatAiHighErrorRate
+        expr: wechat_ai_http_5xx_ratio >= 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: WeChat-AI HTTP 5xx ratio is elevated
+          description: The rolling five-minute 5xx ratio is at least 5%.
+
+      - alert: WeChatAiCriticalErrorRate
+        expr: wechat_ai_http_5xx_ratio >= 0.20
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: WeChat-AI HTTP 5xx ratio is critical
+          description: The rolling five-minute 5xx ratio is at least 20%.
+
+      - alert: WeChatAiInboxNearCapacity
+        expr: wechat_ai_inbox_capacity > 0 and wechat_ai_inbox_depth / wechat_ai_inbox_capacity >= 0.80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: WeChat-AI inbound queue is near capacity
+          description: The durable Redis Stream has remained at least 80% full for 5 minutes.
+
+      - alert: WeChatAiDeadLettersPresent
+        expr: wechat_ai_inbox_dead_letters > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: WeChat-AI has inbound dead letters
+          description: Poison messages require review in Admin → System → Message dead letters.
+
+      - alert: WeChatAiConfigLoadFailed
+        expr: wechat_ai_runtime_config_nodes{status="load_failed"} > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: An API node failed to load runtime configuration
+          description: Check Redis connectivity and whether LLM_PROVIDER_SECRET is identical on every node.
+
+      - alert: WeChatAiConfigNotConverged
+        expr: sum(wechat_ai_runtime_config_nodes{status=~"lagging|mismatch"}) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: WeChat-AI runtime configuration has not converged
+          description: At least one API node is behind or has a different effective configuration digest.
+
+      - alert: WeChatAiEventLoopBlocked
+        expr: wechat_ai_nodejs_event_loop_lag_seconds >= 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: WeChat-AI Node.js event loop is blocked
+          description: Scheduling lag has remained above one second for 2 minutes.
+
+      - alert: WeChatAiOtlpExporterDown
+        expr: wechat_ai_otel_exporter_up == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: WeChat-AI OTLP export is failing
+          description: Application traffic is unaffected, but external telemetry is incomplete.
+
+      - alert: WeChatAiRateLimitBackendError
+        expr: sum(increase(wechat_ai_rate_limit_decisions_total{result="error"}[5m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: WeChat-AI distributed rate limiter cannot reach Redis
+          description: Protected login/model entry points fail closed until Redis Lua decisions recover.
+
+      - alert: WeChatAiRateLimitLocalFallback
+        expr: sum(increase(wechat_ai_rate_limit_decisions_total{source="local_fallback"}[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: WeChat-AI rate limiting fell back to per-node memory
+          description: Public CDN traffic remains available, but its limit is temporarily no longer fleet-wide.
+
+      - alert: WeChatAiRateLimitHighDenialRatio
+        expr: sum(rate(wechat_ai_rate_limit_decisions_total{result="limited"}[10m])) / clamp_min(sum(rate(wechat_ai_rate_limit_decisions_total{result=~"allowed|limited"}[10m])), 0.001) > 0.20
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: WeChat-AI rate-limit denial ratio is high
+          description: More than 20% of protected decisions have been denied for 10 minutes; investigate abuse or overly low limits.

@@ -3,6 +3,11 @@ import type { RedisStore } from "./client.js";
 import { newId, nowIso, dayKey } from "./client.js";
 import { K } from "./keys.js";
 import {
+  createOwnerToken,
+  releaseOwnedLock,
+  tryAcquireOwnedLock,
+} from "./redis-lock.js";
+import {
   defaultPersonaIdCache,
   invalidateDefaultPersonaCache,
   invalidatePromptCache,
@@ -2103,23 +2108,28 @@ export async function tryAcquireProactiveLock(
   botAccountId: string,
   peerId: string,
   ttlSec: number,
-): Promise<boolean> {
-  const ok = await db.redis.set(
+): Promise<string | null> {
+  const token = createOwnerToken("proactive");
+  const ok = await tryAcquireOwnedLock(
+    db,
     K.proactiveLock(botAccountId, peerId),
-    "1",
-    "EX",
+    token,
     Math.max(30, ttlSec),
-    "NX",
   );
-  return ok === "OK";
+  return ok ? token : null;
 }
 
 export async function releaseProactiveLock(
   db: RedisStore,
   botAccountId: string,
   peerId: string,
-): Promise<void> {
-  await db.del(K.proactiveLock(botAccountId, peerId));
+  ownerToken: string,
+): Promise<boolean> {
+  return releaseOwnedLock(
+    db,
+    K.proactiveLock(botAccountId, peerId),
+    ownerToken,
+  );
 }
 
 export async function getProactiveDayCount(

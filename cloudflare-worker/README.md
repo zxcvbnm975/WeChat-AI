@@ -54,7 +54,7 @@ Dashboard **不能**直接上传整个 `src/` 文件夹；「Upload your static 
 | `HEALTH_TIMEOUT_MS` | Text（可选） | `1500` |
 | `HEALTH_ON_REQUEST` | Text（可选） | 默认关；`true` 会恢复慢路径，**勿开** |
 | `ORIGIN_HOST_MODE` | Text（可选） | `preserve` |
-| `ORIGIN_PROXY_SECRET` | Secret（可选） | 随机长串 |
+| `ORIGIN_PROXY_SECRET` | Secret（生产推荐） | 与每个 API 节点同名环境变量一致的随机长串 |
 | `ADSENSE_CLIENT` | Text（可选） | 如 `ca-pub-…`；有值则注入广告脚本 |
 | `ADSENSE_ENABLED` | Text（可选） | 默认 `true`；设 `false` 关闭注入 |
 | `ADSENSE_SKIP_PATHS` | Text（可选） | 默认 `/admin,/api/,/__lb/,/cdn/,/health` |
@@ -71,7 +71,7 @@ Dashboard **不能**直接上传整个 `src/` 文件夹；「Upload your static 
 cd cloudflare-worker
 npm install
 # 编辑 wrangler.toml [vars] ORIGINS，或：
-npx wrangler secret put ORIGIN_PROXY_SECRET   # 可选
+npx wrangler secret put ORIGIN_PROXY_SECRET   # 生产推荐；API 节点必须配置同值
 npx wrangler deploy
 ```
 
@@ -90,7 +90,7 @@ npx wrangler deploy
 | `HEALTH_TIMEOUT_MS` | `1500` | 探活超时 |
 | `HEALTH_ON_REQUEST` | 关 | `true` 时每次请求 await 探活（慢，仅调试） |
 | `ORIGIN_HOST_MODE` | `preserve` | `preserve` 转发用户 Host；`origin` 改写为源站 Host |
-| `ORIGIN_PROXY_SECRET` | — | 若设置，注入请求头 `X-WeChat-AI-Proxy-Secret` |
+| `ORIGIN_PROXY_SECRET` | — | 注入 `X-WeChat-AI-Proxy-Secret`，API 据此信任真实客户端 IP；生产推荐 |
 | `ADSENSE_CLIENT` | — | AdSense 发布商 ID（`ca-pub-…`）；设置后对公开 HTML 注入脚本 |
 | `ADSENSE_ENABLED` | `true` | `false` 时关闭注入（即使配置了 CLIENT） |
 | `ADSENSE_SKIP_PATHS` | 见上 | 不注入广告的路径前缀（逗号分隔） |

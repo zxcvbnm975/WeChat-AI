@@ -2,6 +2,12 @@ import type { RedisStore } from "./client.js";
 import { newId, nowIso } from "./client.js";
 import { K } from "./keys.js";
 import {
+  createOwnerToken,
+  releaseOwnedLock,
+  renewOwnedLock,
+  tryAcquireOwnedLock,
+} from "./redis-lock.js";
+import {
   getBotAccount,
   listBotAccounts,
   listPeers,
@@ -314,44 +320,37 @@ export async function tryAcquireBroadcastLock(
   jobId: string,
   workerId: string,
   ttlSec = 60,
-): Promise<boolean> {
-  const ok = await db.redis.set(
+): Promise<string | null> {
+  const token = createOwnerToken(`broadcast:${workerId}`);
+  const ok = await tryAcquireOwnedLock(
+    db,
     K.broadcastLock(jobId),
-    workerId,
-    "EX",
+    token,
     Math.max(15, ttlSec),
-    "NX",
   );
-  return ok === "OK";
+  return ok ? token : null;
 }
 
 export async function renewBroadcastLock(
   db: RedisStore,
   jobId: string,
-  workerId: string,
+  ownerToken: string,
   ttlSec = 60,
 ): Promise<boolean> {
-  const cur = await db.redis.get(K.broadcastLock(jobId));
-  if (cur !== workerId) return false;
-  await db.redis.set(
+  return renewOwnedLock(
+    db,
     K.broadcastLock(jobId),
-    workerId,
-    "EX",
+    ownerToken,
     Math.max(15, ttlSec),
   );
-  return true;
 }
 
 export async function releaseBroadcastLock(
   db: RedisStore,
   jobId: string,
-  workerId?: string,
-): Promise<void> {
-  if (workerId) {
-    const cur = await db.redis.get(K.broadcastLock(jobId));
-    if (cur && cur !== workerId) return;
-  }
-  await db.del(K.broadcastLock(jobId));
+  ownerToken: string,
+): Promise<boolean> {
+  return releaseOwnedLock(db, K.broadcastLock(jobId), ownerToken);
 }
 
 export async function setBroadcastActive(

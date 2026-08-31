@@ -142,13 +142,13 @@ export class BroadcastRunner {
 
   private async processJob(initial: BroadcastJob): Promise<void> {
     const lockTtl = this.opts.lockTtlSec ?? 60;
-    const got = await tryAcquireBroadcastLock(
+    const lockToken = await tryAcquireBroadcastLock(
       this.opts.db,
       initial.id,
       this.opts.workerId,
       lockTtl,
     );
-    if (!got) {
+    if (!lockToken) {
       this.opts.log?.(
         `[broadcast] job=${initial.id} lock held by another worker`,
       );
@@ -160,7 +160,7 @@ export class BroadcastRunner {
       await releaseBroadcastLock(
         this.opts.db,
         job.id,
-        this.opts.workerId,
+        lockToken,
       );
       return;
     }
@@ -265,12 +265,15 @@ export class BroadcastRunner {
 
         const now = Date.now();
         if (now - lastRenew > 15_000) {
-          await renewBroadcastLock(
+          const renewed = await renewBroadcastLock(
             this.opts.db,
             job.id,
-            this.opts.workerId,
+            lockToken,
             lockTtl,
           );
+          if (!renewed) {
+            throw new Error("broadcast_lock_lost");
+          }
           lastRenew = now;
         }
 
@@ -341,7 +344,7 @@ export class BroadcastRunner {
       await releaseBroadcastLock(
         this.opts.db,
         initial.id,
-        this.opts.workerId,
+        lockToken,
       );
     }
   }

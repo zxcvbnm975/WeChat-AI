@@ -4,14 +4,20 @@ import { LOG_LEVELS, VISION_MODES, type AppConfig } from "./config.js";
  * Declarative registry of every runtime-editable config field.
  *
  * Scope rule (see docs/runtime-settings.md): bootstrap-critical config stays
- * env-only — REDIS_URL, LLM_* (platform model creds), LLM_PROVIDER_SECRET,
- * SESSION_COOKIE_NAME / COOKIE_SECURE, PUBLIC_BASE_URL / CORS_ORIGINS,
- * WECHAT_AI_HOST / PORT / TOKEN, LINUXDO_ADMIN_IDS, APP_VERSION.
+ * env-only — REDIS_URL, LLM_PROVIDER_SECRET, SESSION_COOKIE_NAME /
+ * COOKIE_SECURE, CORS_ORIGINS, WECHAT_AI_HOST / PORT / TOKEN,
+ * LINUXDO_ADMIN_IDS, APP_VERSION. Platform LLM settings and PUBLIC_BASE_URL
+ * are editable but restart-gated because their consumers are built at boot.
  * Everything else is editable from the admin panel; env supplies the default.
  */
 
 /** AppConfig fields the admin panel may override. */
 export type RuntimeSettingKey =
+  // platform / site
+  | "llmBaseUrl"
+  | "llmApiKey"
+  | "llmModel"
+  | "publicBaseUrl"
   // chat
   | "splitReply"
   | "multiBubbleJson"
@@ -27,6 +33,14 @@ export type RuntimeSettingKey =
   | "replyDelayThinkExtraMs"
   | "allowUnapproved"
   | "peerRatePerMinute"
+  // distributed rate limiting
+  | "rateLimitEnabled"
+  | "rateLimitAuthLoginPerMinute"
+  | "rateLimitAuthRegisterPerMinute"
+  | "rateLimitAuthOauthPerMinute"
+  | "rateLimitInvitePeekPerMinute"
+  | "rateLimitTryChatPerMinute"
+  | "rateLimitCdnPerMinute"
   // memory
   | "memoryExtractEveryN"
   | "memoryTopK"
@@ -103,6 +117,10 @@ export type RuntimeSettingKey =
   | "workerWeightTtlSec"
   | "replyConcurrency"
   | "inboxMaxLen"
+  | "inboxClaimIdleSec"
+  | "inboxMaxDeliveries"
+  | "inboxDeadLetterMaxLen"
+  | "inboxShutdownGraceSec"
   | "logLevel"
   | "logSlowRequestMs"
   // broadcast
@@ -129,6 +147,7 @@ export type SettingType =
   | "secret";
 
 export type SettingGroupId =
+  | "platform"
   | "chat"
   | "memory"
   | "sticker"
@@ -139,6 +158,7 @@ export type SettingGroupId =
   | "p2p"
   | "trychat"
   | "auth"
+  | "ratelimit"
   | "worker"
   | "broadcast"
   | "ota"
@@ -151,6 +171,11 @@ export interface SettingGroup {
 }
 
 export const SETTING_GROUPS: SettingGroup[] = [
+  {
+    id: "platform",
+    label: "平台与站点",
+    desc: "平台级大模型 API 与对外主域名（保存后需重启各节点）",
+  },
   { id: "chat", label: "对话与回复", desc: "分条、节奏、历史长度与限流" },
   { id: "memory", label: "长期记忆", desc: "抽取频率与注入条数" },
   { id: "sticker", label: "表情包", desc: "是否允许发送与单条上限" },
@@ -169,6 +194,11 @@ export const SETTING_GROUPS: SettingGroup[] = [
   { id: "p2p", label: "用户互聊", desc: "@用户名 转发的时效与配额" },
   { id: "trychat", label: "网页试聊", desc: "试聊开关与每日/每会话配额" },
   { id: "auth", label: "注册与邀请", desc: "本地注册、密码强度与邀请码策略" },
+  {
+    id: "ratelimit",
+    label: "分布式限流",
+    desc: "全节点共享的登录、注册、试聊与公共资源滑动窗口",
+  },
   { id: "worker", label: "Worker 与调度", desc: "租约、再平衡与队列容量" },
   { id: "broadcast", label: "广播", desc: "发送间隔、文本上限与历史保留" },
   { id: "ota", label: "OTA 与节点标签", desc: "在线更新与多节点展示信息" },
@@ -192,6 +222,8 @@ export interface SettingSpec {
    * Rendered as a <select> in the admin panel.
    */
   options?: readonly string[];
+  /** Optional string normalizer/validator. Return null to reject the input. */
+  normalize?: (value: string) => string | null;
   /**
    * Value is baked into Fastify / a worker pool / a boot branch and cannot be
    * hot-applied. Saved to Redis and shown with a「需重启」badge.
@@ -200,10 +232,73 @@ export interface SettingSpec {
   hint?: string;
 }
 
+function normalizeHttpUrl(value: string, originOnly = false): string | null {
+  const raw = value.trim();
+  if (!raw || raw.length > 2048) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password || url.search || url.hash) return null;
+    if (originOnly && url.pathname !== "/") return null;
+    return originOnly ? url.origin : url.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+function normalizeRequiredText(value: string): string | null {
+  const normalized = value.trim();
+  if (!normalized || normalized.length > 256 || /\s/.test(normalized)) {
+    return null;
+  }
+  return normalized;
+}
+
 /**
  * Ordered registry. Order drives the admin panel layout within each group.
  */
 export const SETTING_SPECS: SettingSpec[] = [
+  // ── 平台与站点（启动时构造，保存后需重启） ──
+  {
+    key: "llmBaseUrl",
+    env: "LLM_BASE_URL",
+    group: "platform",
+    label: "平台大模型 API 地址",
+    type: "string",
+    restart: true,
+    normalize: (value) => normalizeHttpUrl(value),
+    hint: "OpenAI 兼容地址，可包含 /v1；聊天内容和 Key 会发往此地址，请只填可信服务",
+  },
+  {
+    key: "llmApiKey",
+    env: "LLM_API_KEY",
+    group: "platform",
+    label: "平台大模型 API Key",
+    type: "secret",
+    restart: true,
+    hint: "只显示掩码；留空不修改，输入 - 清空；保存后重启各节点",
+  },
+  {
+    key: "llmModel",
+    env: "LLM_MODEL",
+    group: "platform",
+    label: "平台大模型名称",
+    type: "string",
+    restart: true,
+    normalize: normalizeRequiredText,
+    hint: "填写上游服务支持的模型 ID，保存后重启各节点",
+  },
+  {
+    key: "publicBaseUrl",
+    env: "PUBLIC_BASE_URL",
+    group: "platform",
+    label: "平台主域名",
+    type: "string",
+    restart: true,
+    normalize: (value) => normalizeHttpUrl(value, true),
+    hint: "例如 https://ai.example.com；不含路径。DNS、TLS 与 OAuth 回调仍需在部署平台配置",
+  },
+
   // ── 对话与回复 ──
   {
     key: "splitReply",
@@ -830,6 +925,75 @@ export const SETTING_SPECS: SettingSpec[] = [
     max: 1000,
   },
 
+  // ── Redis 分布式限流 ──
+  {
+    key: "rateLimitEnabled",
+    env: "RATE_LIMIT_ENABLED",
+    group: "ratelimit",
+    label: "启用分布式限流",
+    type: "bool",
+    hint: "关闭会同时停用登录、注册、试聊、公共资源和微信联系人速率限制",
+  },
+  {
+    key: "rateLimitAuthLoginPerMinute",
+    env: "RATE_LIMIT_AUTH_LOGIN_PER_MINUTE",
+    group: "ratelimit",
+    label: "密码登录每分钟上限",
+    type: "int",
+    min: 1,
+    max: 10000,
+    hint: "同时按客户端 IP 和用户名限制",
+  },
+  {
+    key: "rateLimitAuthRegisterPerMinute",
+    env: "RATE_LIMIT_AUTH_REGISTER_PER_MINUTE",
+    group: "ratelimit",
+    label: "注册每分钟上限",
+    type: "int",
+    min: 1,
+    max: 10000,
+    hint: "同时按客户端 IP 和用户名限制",
+  },
+  {
+    key: "rateLimitAuthOauthPerMinute",
+    env: "RATE_LIMIT_AUTH_OAUTH_PER_MINUTE",
+    group: "ratelimit",
+    label: "OAuth 每分钟上限",
+    type: "int",
+    min: 1,
+    max: 10000,
+    hint: "登录发起与回调分别按客户端 IP 限制",
+  },
+  {
+    key: "rateLimitInvitePeekPerMinute",
+    env: "RATE_LIMIT_INVITE_PEEK_PER_MINUTE",
+    group: "ratelimit",
+    label: "邀请码预检每分钟上限",
+    type: "int",
+    min: 1,
+    max: 10000,
+  },
+  {
+    key: "rateLimitTryChatPerMinute",
+    env: "RATE_LIMIT_TRY_CHAT_PER_MINUTE",
+    group: "ratelimit",
+    label: "网页试聊每分钟上限",
+    type: "int",
+    min: 1,
+    max: 10000,
+    hint: "按登录用户限制模型请求突发流量；每日与每会话配额仍独立生效",
+  },
+  {
+    key: "rateLimitCdnPerMinute",
+    env: "RATE_LIMIT_CDN_PER_MINUTE",
+    group: "ratelimit",
+    label: "公共表情资源每分钟上限",
+    type: "int",
+    min: 1,
+    max: 100000,
+    hint: "按客户端 IP；Redis 故障时退回单节点本地限流",
+  },
+
   // ── Worker 与调度 ──
   {
     key: "workerEnabled",
@@ -927,10 +1091,49 @@ export const SETTING_SPECS: SettingSpec[] = [
     key: "inboxMaxLen",
     env: "INBOX_MAX_LEN",
     group: "worker",
-    label: "进程内队列深度上限",
+    label: "持久消息队列深度上限",
     type: "int",
     min: 100,
     max: 1000000,
+  },
+  {
+    key: "inboxClaimIdleSec",
+    env: "INBOX_CLAIM_IDLE_SEC",
+    group: "worker",
+    label: "消息失联重领时间(秒)",
+    hint: "处理中的消息超过此时间仍未确认，会由在线节点重新认领；应大于一次模型调用和发送的最长耗时。",
+    type: "int",
+    min: 30,
+    max: 86400,
+  },
+  {
+    key: "inboxMaxDeliveries",
+    env: "INBOX_MAX_DELIVERIES",
+    group: "worker",
+    label: "消息最大投递次数",
+    hint: "达到上限后进入死信队列，避免坏消息无限重试。",
+    type: "int",
+    min: 1,
+    max: 100,
+  },
+  {
+    key: "inboxDeadLetterMaxLen",
+    env: "INBOX_DEAD_LETTER_MAX_LEN",
+    group: "worker",
+    label: "死信保留上限",
+    type: "int",
+    min: 100,
+    max: 1000000,
+  },
+  {
+    key: "inboxShutdownGraceSec",
+    env: "INBOX_SHUTDOWN_GRACE_SEC",
+    group: "worker",
+    label: "停机任务排空宽限(秒)",
+    hint: "SIGTERM/OTA 重启时先等待已领取回复完成；超时后未确认消息立即交给其他节点。应小于容器 stop grace。",
+    type: "int",
+    min: 1,
+    max: 300,
   },
   {
     key: "logLevel",
@@ -1097,6 +1300,7 @@ export function coerceSetting(
       // Reject rather than clamp: silently substituting a value for a closed
       // set would hide the typo instead of surfacing it.
       if (spec.options && !spec.options.includes(s)) return null;
+      if (spec.normalize) return spec.normalize(s);
       return s;
     }
   }

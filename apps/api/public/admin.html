@@ -3905,7 +3905,8 @@
             <div class="row-actions" style="gap:8px;flex-wrap:wrap">
               <button class="btn btn-secondary btn-sm" type="button" id="nodesWeightPrune" title="权重在节点消失后会自动过期删除；这里可以不等宽限期立即清理"><i class="bi bi-eraser" aria-hidden="true"></i>立即清理权重</button>
               <button class="btn btn-secondary btn-sm" type="button" id="nodesReleaseUploadBtn" title="上传本机 release-pack 生成的 files.json，发布为当前 OTA 通道"><i class="bi bi-cloud-upload" aria-hidden="true"></i>上传通道包</button>
-              <button class="btn btn-primary btn-sm" type="button" id="nodesUpdateOutdated" title="对所有在线且版本落后的节点下发 OTA"><i class="bi bi-cloud-arrow-down" aria-hidden="true"></i>更新全部落后</button>
+              <button class="btn btn-primary btn-sm" type="button" id="nodesUpdateOutdated" title="先更新金丝雀节点，健康观察通过后逐批推进"><i class="bi bi-signpost-split" aria-hidden="true"></i>启动灰度发布</button>
+              <button class="btn btn-danger btn-sm" type="button" id="nodesRolloutAbort" style="display:none" title="停止继续扩散，并自动回退已更新节点"><i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>停止并回滚</button>
             </div>
           </div>
           <p class="muted" id="nodesWeightHint" style="margin:8px 0 0;font-size:13px"></p>
@@ -4491,6 +4492,24 @@
         <p class="page-sub">健康检查、Worker 批量操作与非敏感配置（不展示密钥）</p>
         <p class="page-meta" id="systemMeta">—</p>
         <div class="cards stagger" id="sysCards"></div>
+        <div class="panel" id="sysObservabilityPanel">
+          <div class="panel-head">
+            <div>
+              <h3>健康与告警</h3>
+              <p class="muted" style="margin:4px 0 0;font-size:13px">分层健康检查、Prometheus 与 OpenTelemetry 状态；降级项不会自动摘除健康 Web 流量</p>
+            </div>
+            <button class="btn btn-ghost btn-sm" type="button" id="sysObsReload">刷新</button>
+          </div>
+          <div class="cards stagger" id="sysObsCards" style="margin-top:12px"></div>
+          <div id="sysObsAlerts" style="margin-top:12px"></div>
+          <div class="table-wrap" style="margin-top:12px">
+            <table>
+              <thead><tr><th>组件</th><th>状态</th><th>延迟</th><th>说明</th><th>影响接流量</th></tr></thead>
+              <tbody id="sysObsChecks"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody>
+            </table>
+          </div>
+          <p class="muted" id="sysObsTelemetry" style="margin:10px 0 0;font-size:12px"></p>
+        </div>
         <div class="panel">
           <div class="panel-head">
             <div>
@@ -4520,11 +4539,35 @@
           <div class="panel-head">
             <div>
               <h3>Worker 运行态</h3>
-              <p class="muted" style="margin:4px 0 0;font-size:13px">进程内 poll 租约与回复队列（同 API 进程）</p>
+              <p class="muted" style="margin:4px 0 0;font-size:13px">进程内 poll 租约与共享 Redis Streams 回复队列</p>
             </div>
           </div>
           <div class="cards stagger" id="sysWorkerStatCards" style="margin-top:12px"></div>
           <p class="muted" id="sysWorkerStatHint" style="margin:8px 0 0;font-size:12px"></p>
+        </div>
+        <div class="panel" id="sysDeadLetterPanel">
+          <div class="panel-head">
+            <div>
+              <h3>消息死信</h3>
+              <p class="muted" style="margin:4px 0 0;font-size:13px">仅超管可见；先确认错误原因已修复，再将原消息重新放回持久队列</p>
+            </div>
+            <div class="row-actions">
+              <button class="btn btn-ghost btn-sm" type="button" id="sysDeadReload">刷新</button>
+              <button class="btn btn-primary btn-sm" type="button" id="sysDeadReplay">重放选中</button>
+              <button class="btn btn-secondary btn-sm" type="button" id="sysDeadDelete">删除选中</button>
+              <button class="btn btn-danger btn-sm" type="button" id="sysDeadPurge">清空全部</button>
+            </div>
+          </div>
+          <p class="muted" id="sysDeadMeta" style="margin:8px 0;font-size:12px">加载中…</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th style="width:36px"><input type="checkbox" id="sysDeadAll" aria-label="全选死信" /></th><th>失败时间</th><th>任务</th><th>错误</th><th>投递</th><th>操作</th></tr></thead>
+              <tbody id="sysDeadRows"><tr><td colspan="6" class="muted">暂无数据</td></tr></tbody>
+            </table>
+          </div>
+          <div class="row-actions" style="margin-top:10px">
+            <button class="btn btn-ghost btn-sm" type="button" id="sysDeadMore" hidden>加载更多</button>
+          </div>
         </div>
         <div class="panel">
           <div class="panel-head">
@@ -4633,6 +4676,26 @@
           </div>
           <p class="muted" id="settingsDirtyHint" style="margin-top:10px;font-size:12px" hidden></p>
           <div id="settingsWarnings" style="margin-top:10px"></div>
+        </div>
+
+        <div class="panel" style="margin-top:14px">
+          <div class="panel-head">
+            <div>
+              <h3>配置生效状态</h3>
+              <p class="muted" style="margin:4px 0 0;font-size:13px">覆盖所有 API 进程，不依赖机器人 Worker；异常只告警，不影响就绪检查。</p>
+            </div>
+          </div>
+          <div id="settingsFleet" style="margin-top:12px"><p class="muted">加载中…</p></div>
+        </div>
+
+        <div class="panel" style="margin-top:14px">
+          <div class="panel-head">
+            <div>
+              <h3>配置历史</h3>
+              <p class="muted" style="margin:4px 0 0;font-size:13px">保留最近 50 个版本；密钥仅显示设置状态，不显示内容。</p>
+            </div>
+          </div>
+          <div id="settingsHistory" style="margin-top:12px"><p class="muted">加载中…</p></div>
         </div>
 
         <div id="settingsGroups"></div>
@@ -5328,6 +5391,7 @@
       const pollable = Number(ws.pollable ?? 0);
       const inbox = Number(ws.inboxDepth ?? 0);
       const inboxMax = Number(ws.inboxMaxLen ?? 0);
+      const deadLetters = Number(ws.inboxDeadLetterDepth ?? 0);
       const dropped = Number(ws.inboxDropped ?? 0);
       const atCap = Boolean(ws.atCapacity);
       const inboxHot = inboxMax > 0 && inbox >= inboxMax * 0.7;
@@ -5346,11 +5410,12 @@
       }
       rows.push(
         [
-          "Inbox(本机)",
+          "Inbox(共享)",
           `${inbox} / ${inboxMax || "—"}`,
           dropped > 0 || inboxHot ? "warn" : "",
         ],
         ["Inbox peak", Number(ws.inboxPeak || 0), ""],
+        ["死信(共享)", deadLetters, deadLetters > 0 ? "warn" : ""],
         ["Dropped", dropped, dropped > 0 ? "warn" : ""],
         ["已处理(本机)", Number(ws.jobsProcessed || 0), "accent"],
         ["失败(本机)", Number(ws.jobsFailed || 0), Number(ws.jobsFailed || 0) > 0 ? "warn" : ""],
@@ -6319,6 +6384,8 @@
       groups: [],
       canEdit: false,
       warnings: [],
+      fleet: { nodes: [], summary: {} },
+      history: [],
       meta: {},
       /** key -> 待保存的新值 */
       dirty: new Map(),
@@ -6540,6 +6607,86 @@
         .join("");
     }
 
+    function renderSettingsFleet() {
+      const box = $("settingsFleet");
+      if (!box) return;
+      const fleet = settingsState.fleet || { nodes: [], summary: {} };
+      const labels = {
+        synced: ["已同步", "ok"],
+        restart_required: ["等待重启", "warn"],
+        lagging: ["配置落后", "warn"],
+        mismatch: ["摘要不一致", "danger"],
+        load_failed: ["加载失败", "danger"],
+      };
+      if (!(fleet.nodes || []).length) {
+        box.innerHTML = '<p class="muted">暂无 API 节点心跳</p>';
+        return;
+      }
+      box.innerHTML =
+        '<div class="table-wrap"><table><thead><tr><th>节点</th><th>状态</th><th>版本</th><th>配置摘要</th><th>最近加载</th></tr></thead><tbody>' +
+        fleet.nodes.map((node) => {
+          const state = labels[node.status] || [node.status, "muted"];
+          const nodeName = node.label || node.hostname || node.id;
+          const detail = [node.region, node.version, `PID ${node.pid}`].filter(Boolean).join(" · ");
+          const err = node.loadError ? `<div class="muted" style="color:var(--danger);margin-top:3px">${esc(node.loadError)}</div>` : "";
+          return `<tr><td><strong>${esc(nodeName)}</strong><div class="muted">${esc(detail)}</div></td>` +
+            `<td><span class="badge ${esc(state[1])}">${esc(state[0])}</span>${err}</td>` +
+            `<td>v${esc(node.loadedRevision)}${node.pendingRestartRevision != null ? `<div class="muted">v${esc(node.pendingRestartRevision)} 待重启</div>` : ""}</td>` +
+            `<td><code>${esc(node.documentDigest || "—")}</code></td>` +
+            `<td>${node.loadedAt ? esc(new Date(node.loadedAt).toLocaleString()) : "—"}</td></tr>`;
+        }).join("") +
+        "</tbody></table></div>";
+    }
+
+    function renderSettingsHistory() {
+      const box = $("settingsHistory");
+      if (!box) return;
+      const rows = settingsState.history || [];
+      if (!rows.length) {
+        box.innerHTML = '<p class="muted">尚无配置修改记录</p>';
+        return;
+      }
+      const actions = { bootstrap: "初始版本", update: "修改", reset: "恢复默认", rollback: "回滚" };
+      box.innerHTML = rows.map((row) => {
+        const changes = (row.changes || []).length
+          ? row.changes.map((change) =>
+              `<li><strong>${esc(change.label || change.key)}</strong>：${esc(settingsFmtValue({ type: "string" }, change.before))} → ${esc(settingsFmtValue({ type: "string" }, change.after))}${change.restart ? "（需重启）" : ""}</li>`,
+            ).join("")
+          : '<li class="muted">基线快照</li>';
+        const rollback = settingsState.canEdit && row.revision !== settingsState.meta.revision
+          ? `<button class="btn btn-ghost btn-sm" type="button" data-settings-rollback="${esc(row.revision)}">回滚到此版本</button>`
+          : "";
+        return `<div style="padding:12px 0;border-bottom:1px solid var(--border)">` +
+          `<div class="panel-head"><div><strong>v${esc(row.revision)}</strong> · ${esc(actions[row.action] || row.action)} · <code>${esc(row.digest)}</code>` +
+          `<div class="muted" style="margin-top:3px">${esc(new Date(row.updatedAt).toLocaleString())} · ${esc(row.updatedBy || "system")}${row.rolledBackFrom != null ? ` · 来源 v${esc(row.rolledBackFrom)}` : ""}</div></div>${rollback}</div>` +
+          `<ul style="margin:8px 0 0;padding-left:20px">${changes}</ul></div>`;
+      }).join("");
+      box.querySelectorAll("[data-settings-rollback]").forEach((button) => {
+        button.onclick = () => rollbackSettingsVersion(Number(button.dataset.settingsRollback));
+      });
+    }
+
+    async function rollbackSettingsVersion(revision) {
+      if (settingsPendingCount()) {
+        toast("请先保存或放弃当前未保存改动", true);
+        return;
+      }
+      const ok = await confirmDialog(
+        `回滚到配置 v${revision}？`,
+        "系统会创建一个新的配置版本，不会删除现有历史。包含平台模型或主域名时，相关节点仍需重启。",
+        { danger: true, okText: "确认回滚", requireText: `v${revision}` },
+      );
+      if (!ok) return;
+      const d = await api("/api/v1/admin/settings/runtime/rollback", {
+        method: "POST",
+        body: { revision },
+      });
+      settingsAbsorb(d, "clear");
+      state.cache.settings = d;
+      toast(`已回滚并创建 v${d.revision}`);
+      logOp("回滚运行时配置", `目标 v${revision}，新版本 v${d.revision}`);
+    }
+
     /**
      * @param d       server payload
      * @param pending "clear" after a successful write, "keep" for any refresh
@@ -6551,7 +6698,11 @@
       settingsState.groups = d.groups || [];
       settingsState.canEdit = d.canEdit !== false;
       settingsState.warnings = d.warnings || [];
+      settingsState.fleet = d.fleet || { nodes: [], summary: {} };
+      settingsState.history = d.history || [];
       settingsState.meta = {
+        revision: Number(d.revision || 0),
+        digest: d.digest || "",
         updatedAt: d.updatedAt || "",
         updatedBy: d.updatedBy || "",
         overriddenCount: d.overriddenCount || 0,
@@ -6582,11 +6733,13 @@
           ? `最近修改 ${new Date(m.updatedAt).toLocaleString()}${m.updatedBy ? ` · ${m.updatedBy}` : ""}`
           : "尚无覆盖，全部使用 .env 默认值";
         sum.textContent =
-          `${m.overriddenCount}/${settingsState.items.length} 项已覆盖 · ${who} · ` +
+          `v${m.revision} · ${m.digest || "—"} · ${m.overriddenCount}/${settingsState.items.length} 项已覆盖 · ${who} · ` +
           `其他节点最长 ${Math.round(m.refreshMs / 1000)} 秒内同步` +
           (settingsState.canEdit ? "" : " · 只有超管可修改");
       }
       renderSettingsWarnings();
+      renderSettingsFleet();
+      renderSettingsHistory();
       renderSettings();
     }
 
@@ -8772,17 +8925,35 @@
         $("nodesWeightHint").textContent = parts.join(" · ");
       }
       const rel = state.cache.nodesRelease;
+      const rollout = state.cache.nodesRollout;
       if ($("nodesReleaseHint")) {
         if (rel && rel.version) {
           $("nodesReleaseHint").textContent =
             `通道版本：${rel.version} · ${rel.fileCount || 0} 文件 · ${Math.round((rel.totalBytes || 0) / 1024)} KB` +
             (rel.requiresInstall ? " · 含依赖变更" : "") +
+            (rel.signed ? ` · 已签名 ${rel.signatureKeyId || ""}` : " · 未签名") +
             (state.cache.nodesOtaEnabled === false ? " · OTA 已关闭" : "");
         } else {
           $("nodesReleaseHint").textContent =
             "通道版本：未发布 — 点「上传通道包」选择 dist/release/<版本>/files.json";
         }
+        if (rollout) {
+          const phaseMap = {
+            canary: "金丝雀观察",
+            rolling: `第 ${Number(rollout.currentBatch || 0) + 1} 批`,
+            rolling_back: "正在自动回滚",
+          };
+          $("nodesReleaseHint").textContent +=
+            ` · 发布中：${phaseMap[rollout.phase] || rollout.phase}` +
+            `（健康 ${rollout.healthy || 0}/${rollout.total || 0}` +
+            (rollout.failed ? `，失败 ${rollout.failed}` : "") +
+            `）`;
+        }
       }
+      const startBtn = $("nodesUpdateOutdated");
+      const abortBtn = $("nodesRolloutAbort");
+      if (startBtn) startBtn.disabled = Boolean(rollout);
+      if (abortBtn) abortBtn.style.display = rollout ? "inline-flex" : "none";
     }
 
     /**
@@ -8804,6 +8975,7 @@
         throw new Error("无法解析 JSON：" + (e.message || e));
       }
       const version = String(pack.version || "").trim();
+      const signature = pack.signature || null;
       const files = Array.isArray(pack.files) ? pack.files : [];
       if (!version) throw new Error("files.json 缺少 version");
       if (!files.length) throw new Error("files.json 没有 files");
@@ -8815,7 +8987,7 @@
       }
       if (
         !window.confirm(
-          `发布 OTA 通道版本？\n\n版本：${version}\n文件数：${files.length}\n\n将上传到 Redis 并设为当前通道，之后可对节点点「更新」。`,
+          `发布 OTA 通道版本？\n\n版本：${version}\n文件数：${files.length}\n签名：${signature ? `Ed25519 · ${signature.keyId || "未知密钥"}` : "未签名"}\n\n将上传到 Redis 并设为当前通道，之后可启动灰度发布。`,
         )
       ) {
         setStatus("", false);
@@ -8853,6 +9025,7 @@
             mode: "publish",
             version,
             files: metaFiles,
+            signature,
             setCurrent: true,
           },
           timeoutMs: 60000,
@@ -8904,22 +9077,37 @@
       const n = (state.cache.nodes || []).filter((x) => x.update?.outdated && x.online).length;
       if (
         !window.confirm(
-          `批量 OTA 更新所有落后节点？\n\n目标版本：${desired}\n当前落后在线约 ${n} 个\n\n各节点将依次/并行应用补丁并重启。`,
+          `启动灰度 OTA 发布？\n\n目标版本：${desired}\n落后在线节点约 ${n} 个\n\n系统会先更新金丝雀节点，稳定观察通过后逐批推进；任一节点失败会停止扩散并自动回滚已更新节点。`,
         )
       ) {
         return;
       }
       try {
-        const r = await api("/api/v1/admin/nodes/update-outdated", {
+        const r = await api("/api/v1/admin/releases/rollouts", {
           method: "POST",
-          body: {},
+          body: { autoRollback: true },
         });
-        toast(`已排队 ${r.queued ?? 0} 个节点`);
-        logOp("批量 OTA", `version=${r.version} queued=${r.queued}`);
+        toast(r.message || "灰度发布已启动");
+        logOp("启动灰度 OTA", `version=${desired} rollout=${r.summary?.id || ""}`);
         await loadNodes(true);
       } catch (e) {
         toast(e.message || String(e), true);
       }
+    }
+
+    async function abortActiveOtaRollout() {
+      const rollout = state.cache.nodesRollout;
+      if (!rollout?.id) return;
+      if (!window.confirm(
+        `停止灰度发布并回滚？\n\n目标版本：${rollout.version}\n回滚版本：${rollout.rollbackVersion || "不可用"}\n\n尚未更新的节点不会再收到任务，已更新节点会自动退回。`,
+      )) return;
+      const r = await api(
+        "/api/v1/admin/releases/rollouts/" + encodeURIComponent(rollout.id) + "/abort",
+        { method: "POST", body: { rollback: true } },
+      );
+      toast(r.summary?.phase === "rolling_back" ? "已停止扩散，正在回滚" : "灰度发布已停止");
+      logOp("停止灰度 OTA", rollout.id);
+      await loadNodes(true);
     }
 
     /**
@@ -9212,6 +9400,7 @@
       state.cache.nodesPayload = d;
       state.cache.nodesRelease = d.release || null;
       state.cache.nodesOtaEnabled = d.otaEnabled !== false;
+      state.cache.nodesRollout = d.rollout || null;
       state.loaded.nodes = true;
       state.lastLoaded.nodes = Date.now();
       if ($("nodesUpdated")) {
@@ -9219,7 +9408,7 @@
       }
       renderFleetNodes(d.nodes || []);
       // Faster poll while any node is mid-OTA
-      const updating = (d.nodes || []).some((n) => {
+      const updating = Boolean(d.rollout) || (d.nodes || []).some((n) => {
         const p = n.update?.status;
         return p && !["failed", "done"].includes(p);
       });
@@ -9275,6 +9464,10 @@
       if ($("nodesUpdateOutdated")) {
         $("nodesUpdateOutdated").onclick = () =>
           updateAllOutdatedNodes().catch((e) => toast(e.message || String(e), true));
+      }
+      if ($("nodesRolloutAbort")) {
+        $("nodesRolloutAbort").onclick = () =>
+          abortActiveOtaRollout().catch((e) => toast(e.message || String(e), true));
       }
       if ($("nodesWeightPrune")) {
         $("nodesWeightPrune").onclick = () =>
@@ -9462,6 +9655,13 @@
           kind: "warn",
           text: `Inbox 堆积 ${ws.inboxDepth} 条，回复可能变慢`,
           actions: [{ label: "Workers", go: "workers" }],
+        });
+      }
+      if (Number(ws?.inboxDeadLetterDepth || 0) > 0) {
+        alerts.push({
+          kind: "bad",
+          text: `消息死信 ${Number(ws.inboxDeadLetterDepth)} 条，请检查 Redis wa:inbox:dead 中的 error 后再重放`,
+          actions: [{ label: "Workers", go: "workers" }, { label: "系统", go: "system" }],
         });
       }
       if (unap > 0) {
@@ -13478,12 +13678,154 @@
       }
     }
 
+    const deadLetterState = { items: [], cursor: null, depth: 0 };
+
+    function selectedDeadLetterIds() {
+      return [...document.querySelectorAll("#sysDeadRows [data-dead-check]:checked")]
+        .map((el) => el.dataset.deadCheck)
+        .filter(Boolean);
+    }
+
+    function renderDeadLetters() {
+      const rows = $("sysDeadRows");
+      if (!rows) return;
+      const items = deadLetterState.items;
+      rows.innerHTML = items.length
+        ? items.map((item) => {
+            const job = item.job || {};
+            const text = job.mediaOnly
+              ? "[媒体消息]"
+              : String(job.text || "").replace(/\s+/g, " ").slice(0, 100) || "[空消息]";
+            const identity = job.id
+              ? `${job.botId || "?"} → ${job.peerId || "?"}`
+              : "损坏的任务 JSON";
+            return `<tr>
+              <td><input type="checkbox" data-dead-check="${esc(item.id)}" aria-label="选择死信 ${esc(item.id)}" /></td>
+              <td title="${esc(item.failedAt || "")}">${item.failedAt ? esc(fmtRel(item.failedAt)) : "—"}</td>
+              <td><div><code>${esc(job.id || item.sourceId || item.id)}</code></div><div class="muted" style="font-size:11px">${esc(identity)}</div><div title="${esc(text)}">${esc(text)}</div></td>
+              <td title="${esc(item.error || "")}">${esc(String(item.error || "—").slice(0, 180))}</td>
+              <td>${Number(item.deliveries || 0)}</td>
+              <td><div class="row-actions"><button class="btn btn-primary btn-sm" type="button" data-dead-replay="${esc(item.id)}">重放</button><button class="btn btn-ghost btn-sm" type="button" data-dead-delete="${esc(item.id)}">删除</button></div></td>
+            </tr>`;
+          }).join("")
+        : `<tr><td colspan="6" class="muted">没有死信</td></tr>`;
+      $("sysDeadMeta").textContent = `当前保留 ${deadLetterState.depth} 条${items.length ? `，已加载 ${items.length} 条` : ""}`;
+      $("sysDeadMore").hidden = !deadLetterState.cursor;
+      $("sysDeadAll").checked = false;
+      rows.querySelectorAll("[data-dead-replay]").forEach((btn) => {
+        btn.onclick = () => replayDeadLetters([btn.dataset.deadReplay]);
+      });
+      rows.querySelectorAll("[data-dead-delete]").forEach((btn) => {
+        btn.onclick = () => deleteDeadLetters([btn.dataset.deadDelete]);
+      });
+    }
+
+    async function loadDeadLetters(append = false) {
+      try {
+        const cursor = append ? deadLetterState.cursor : null;
+        const query = cursor ? `?limit=50&cursor=${encodeURIComponent(cursor)}` : "?limit=50";
+        const data = await api("/api/v1/admin/inbox/dead-letters" + query);
+        deadLetterState.items = append
+          ? deadLetterState.items.concat(data.items || [])
+          : data.items || [];
+        deadLetterState.cursor = data.nextCursor || null;
+        deadLetterState.depth = Number(data.depth || 0);
+        renderDeadLetters();
+      } catch (e) {
+        if (e && (e.status === 403 || e.code === 403)) {
+          $("sysDeadMeta").textContent = "仅超管可查看和处理死信";
+          $("sysDeadRows").innerHTML = `<tr><td colspan="6" class="muted">无权限</td></tr>`;
+          return;
+        }
+        $("sysDeadMeta").textContent = `加载失败：${e.message || e}`;
+      }
+    }
+
+    async function replayDeadLetters(ids) {
+      ids = (ids || []).filter(Boolean);
+      if (!ids.length) return toast("请先选择死信", true);
+      if (!window.confirm(`确认重放 ${ids.length} 条消息？\n\n请先确认对应故障已修复；重放会重新触发 AI 回复。`)) return;
+      const result = await api("/api/v1/admin/inbox/dead-letters/replay", {
+        method: "POST",
+        body: { ids },
+      });
+      toast(result.ok ? `已重放 ${result.replayed} 条` : `重放 ${result.replayed} 条，部分失败`, !result.ok);
+      await loadDeadLetters(false);
+      await loadSystem(true);
+    }
+
+    async function deleteDeadLetters(ids) {
+      ids = (ids || []).filter(Boolean);
+      if (!ids.length) return toast("请先选择死信", true);
+      if (!window.confirm(`确认永久删除 ${ids.length} 条死信？删除后不能重放。`)) return;
+      const result = await api("/api/v1/admin/inbox/dead-letters/delete", {
+        method: "POST",
+        body: { ids },
+      });
+      toast(`已删除 ${result.deleted} 条死信`);
+      await loadDeadLetters(false);
+    }
+
+    function renderObservability(d) {
+      const cards = $("sysObsCards");
+      if (!cards) return;
+      const http = d.httpWindow || {};
+      const telemetry = d.telemetry || {};
+      cards.innerHTML = [
+        ["接流量", d.ready ? "就绪" : "不可用", d.ready ? "accent" : "warn"],
+        ["整体状态", d.degraded ? "降级" : "正常", d.degraded ? "warn" : "accent"],
+        ["活动告警", (d.alerts || []).length, (d.alerts || []).length ? "warn" : "accent"],
+        ["5xx / 5分钟", `${((Number(http.errorRate) || 0) * 100).toFixed(1)}%`, Number(http.errorRate) >= 0.05 ? "warn" : ""],
+        ["事件循环延迟", `${Math.round(Number(d.process?.eventLoopLagMs) || 0)}ms`, Number(d.process?.eventLoopLagMs) >= 1000 ? "warn" : ""],
+        ["内存 RSS", fmtBytes(Number(d.process?.rssBytes) || 0), ""],
+      ].map(([label, value, kind]) =>
+        `<div class="stat${kind === "accent" ? " accent" : kind === "warn" ? " warn" : ""}"><div class="n" style="font-size:20px">${esc(String(value))}</div><div class="l">${esc(label)}</div></div>`,
+      ).join("");
+
+      const alerts = d.alerts || [];
+      $("sysObsAlerts").innerHTML = alerts.length
+        ? alerts.map((alert) =>
+            `<div class="set-warn" style="${alert.severity === "critical" ? "border-color:var(--danger);" : ""}"><i class="bi bi-exclamation-triangle" aria-hidden="true"></i><span><strong>${esc(alert.title)}</strong> · ${esc(alert.detail)}<span class="muted"> · 自 ${esc(new Date(alert.since).toLocaleString())}</span></span></div>`,
+          ).join("")
+        : '<div class="set-warn" style="border-color:rgba(48,209,88,.35)"><i class="bi bi-check-circle" aria-hidden="true"></i><span>当前没有活动告警</span></div>';
+
+      const statusLabel = { pass: ["正常", "ok"], warn: ["降级", "warn"], fail: ["失败", "danger"] };
+      $("sysObsChecks").innerHTML = (d.checks || []).map((check) => {
+        const status = statusLabel[check.status] || [check.status, ""];
+        return `<tr><td><strong>${esc(check.label)}</strong></td><td><span class="badge ${esc(status[1])}">${esc(status[0])}</span></td><td>${check.latencyMs == null ? "—" : `${Math.round(check.latencyMs)}ms`}</td><td>${esc(check.detail || "—")}</td><td>${check.requiredForReady ? "是" : "否"}</td></tr>`;
+      }).join("") || '<tr><td colspan="5" class="muted">暂无检查结果</td></tr>';
+
+      const prom = d.prometheus || {};
+      const rate = d.rateLimiting || {};
+      $("sysObsTelemetry").textContent =
+        `Prometheus：${prom.enabled ? (prom.protected ? "已启用并受令牌保护" : "配置不完整") : "未启用"}` +
+        ` · OpenTelemetry：${telemetry.enabled ? (telemetry.lastError ? "导出失败" : "已启用") : "未启用"}` +
+        ` · 分布式限流：${rate.enabled ? (rate.backendHealthy === false ? "Redis 异常" : "已启用") : "未启用"}` +
+        (rate.enabled ? `（拒绝 ${Number(rate.denied) || 0} 次）` : "") +
+        (rate.localFallbacks ? `（本地降级 ${rate.localFallbacks} 次）` : "") +
+        (telemetry.lastSuccessAt ? ` · 最近成功 ${new Date(telemetry.lastSuccessAt).toLocaleString()}` : "") +
+        (telemetry.lastError ? ` · ${telemetry.lastError}` : "") +
+        (rate.lastError ? ` · 限流最近错误${rate.lastErrorAt ? ` ${new Date(rate.lastErrorAt).toLocaleString()}` : ""}：${rate.lastError}` : "");
+    }
+
+    async function loadObservability() {
+      try {
+        renderObservability(await api("/api/v1/admin/observability"));
+      } catch (e) {
+        if ($("sysObsAlerts")) {
+          $("sysObsAlerts").innerHTML = `<div class="set-warn"><span>健康详情加载失败：${esc(e.message || e)}</span></div>`;
+        }
+      }
+    }
+
     async function loadSystem(force) {
       const d = await api("/api/v1/admin/system");
       state.loaded.system = true;
       state.cache.system = d;
       setLastLoaded("system");
       loadInviteSettings().catch(() => {});
+      loadDeadLetters(false).catch(() => {});
+      loadObservability().catch(() => {});
       const s = d.snapshot || {};
       updateStatusFooter({
         redisOk: d.redisOk,
@@ -13651,6 +13993,38 @@
 
     $("sysReload").onclick = () =>
       loadSystem(true).then(() => toast("已刷新")).catch((e) => toast(e.message, true));
+    $("sysObsReload").onclick = () =>
+      withBusy($("sysObsReload"), () => loadObservability());
+    $("sysDeadReload").onclick = () =>
+      withBusy($("sysDeadReload"), () => loadDeadLetters(false));
+    $("sysDeadMore").onclick = () =>
+      withBusy($("sysDeadMore"), () => loadDeadLetters(true));
+    $("sysDeadAll").onchange = () => {
+      document.querySelectorAll("#sysDeadRows [data-dead-check]").forEach((el) => {
+        el.checked = $("sysDeadAll").checked;
+      });
+    };
+    $("sysDeadReplay").onclick = () =>
+      withBusy($("sysDeadReplay"), () => replayDeadLetters(selectedDeadLetterIds()));
+    $("sysDeadDelete").onclick = () =>
+      withBusy($("sysDeadDelete"), () => deleteDeadLetters(selectedDeadLetterIds()));
+    $("sysDeadPurge").onclick = () =>
+      withBusy($("sysDeadPurge"), async () => {
+        const typed = window.prompt(
+          `将永久删除全部 ${deadLetterState.depth} 条死信，且不能重放。\n\n请输入 PURGE_ALL 确认：`,
+          "",
+        );
+        if (typed !== "PURGE_ALL") {
+          if (typed != null) toast("确认文字不匹配，已取消", true);
+          return;
+        }
+        const result = await api("/api/v1/admin/inbox/dead-letters/delete", {
+          method: "POST",
+          body: { confirm: "PURGE_ALL" },
+        });
+        toast(`已清空 ${result.deleted} 条死信`);
+        await loadDeadLetters(false);
+      });
     $("sysCopyReport").onclick = async () => {
       const text = $("sysReport")?.textContent || "";
       if (!text) {

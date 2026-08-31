@@ -38,6 +38,9 @@ const DENY_BASENAME = new Set([
   ".ds_store",
 ]);
 
+/** Boot recovery must come from the immutable base image, never an OTA pack. */
+const DENY_EXACT = new Set(["scripts/ota-launcher.mjs"]);
+
 const DENY_EXT = new Set([".db", ".db-wal", ".db-shm", ".log", ".bak"]);
 
 /** Files that force requiresInstall when present in the changed set. */
@@ -73,6 +76,7 @@ export function normalizeOtaPath(input: string): string | null {
 
 export function isDeniedOtaPath(relPath: string): boolean {
   const lower = relPath.toLowerCase();
+  if (DENY_EXACT.has(lower)) return true;
   const base = lower.split("/").pop() || "";
   if (DENY_BASENAME.has(base)) return true;
   if (base.startsWith(".env")) return true;

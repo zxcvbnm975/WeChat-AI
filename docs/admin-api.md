@@ -16,6 +16,11 @@ Auth: **Cookie 会话**（OAuth 登录后 `wa_session`），`credentials: includ
 | POST | `/api/v1/auth/logout` | 退出 |
 | GET | `/api/v1/auth/me` | 当前用户（含 `authProvider`、`isSuperAdmin`，不含密码） |
 
+登录、注册、OAuth、邀请码预检和网页试聊使用全节点共享的 Redis 原子限流。被拒绝时返回
+`429 rate_limited`；限流后端不可用且该入口采用安全关闭时返回 `503 rate_limit_unavailable`。
+响应包含 `RateLimit-Limit`、`RateLimit-Remaining`、`RateLimit-Reset`，拒绝时另含
+`Retry-After`。详见 [`docs/rate-limiting.md`](./rate-limiting.md)。
+
 ## 邀请（登录用户）
 
 | Method | Path | 说明 |
@@ -120,11 +125,13 @@ Auth: **Cookie 会话**（OAuth 登录后 `wa_session`），`credentials: includ
 > **超管**：仍为管理员的用户中 `created_at` 最早者（系统首位管理员）。对超管的撤销管理 / 封禁 / 删除一律拒绝（`cannot_revoke_super_admin` / `cannot_ban_super_admin` / `cannot_delete_super_admin`）。
 | GET | `/api/v1/admin/settings/invites` | 邀请策略（配额窗口小时 / 每窗口上限 / TTL / pending） |
 | PATCH | `/api/v1/admin/settings/invites` | 更新邀请策略（Redis 覆盖 env 默认） |
-| GET | `/api/v1/admin/settings/runtime` | **仅超管** 运行时配置：分组 + 全部项（当前值 / env 默认 / 是否已覆盖 / 是否需重启）+ 警告 |
+| GET | `/api/v1/admin/settings/runtime` | **仅超管** 运行时配置、版本摘要、API 节点生效状态、最近 50 个历史版本与警告 |
 | PATCH | `/api/v1/admin/settings/runtime` | **仅超管** `{ patch: {key: value}, reset: [key] }` 写 Redis 覆盖 |
 | POST | `/api/v1/admin/settings/runtime/reset` | **仅超管** 删除全部覆盖，回到 `.env` |
+| POST | `/api/v1/admin/settings/runtime/rollback` | **仅超管** `{ revision }` 恢复历史加密快照并创建递增的新版本 |
+| GET | `/api/v1/admin/observability` | **仅超管** 分层健康、内置告警、队列/配置状态、Prometheus/OTLP 与分布式限流状态 |
 
-> 运行时配置详见 [`docs/runtime-settings.md`](./runtime-settings.md)：`.env` 是默认值，Redis 存覆盖，各节点 5 秒内同步。密钥字段 GET 只返回掩码；PATCH 传空 = 不改，传 `-` = 清空。
+> 运行时配置详见 [`docs/runtime-settings.md`](./runtime-settings.md)：`.env` 是默认值，Redis 存覆盖，各节点 5 秒内同步并上报版本/摘要。平台 LLM API 与主域名位于「平台与站点」分组，保存后后台会列出仍待重启的 API 进程。密钥字段 GET 只返回掩码；PATCH 传空 = 不改，传 `-` = 清空；历史差异也不会返回密钥内容。
 | GET | `/api/v1/admin/bots` | 全部机器人（owner、worker、hasToken、peer 计数；前端分页，后端批量读） |
 | GET | `/api/v1/admin/bots/:botId` | 机器人详情 + peers |
 | PATCH | `/api/v1/admin/bots/:botId` | 改名 / `{ status: active\|inactive }` 启停 |
@@ -174,7 +181,21 @@ Auth: **Cookie 会话**（OAuth 登录后 `wa_session`），`credentials: includ
 | `WORKER_ENABLED` | `true` | 是否在本进程跑 iLink 轮询与回复 |
 | `MAX_BOTS_PER_WORKER` | `500` | 本进程最多同时 long-poll 的 bot 数 |
 | `REPLY_CONCURRENCY` | `16` | 进程内 LLM/发送并发 |
-| `INBOX_MAX_LEN` | `20000` | 入站队列深度上限 |
+| `INBOX_MAX_LEN` | `20000` | Redis Stream 未完成消息上限 |
+| `INBOX_CLAIM_IDLE_SEC` | `600` | 消费者失联多久后重领消息 |
+| `INBOX_MAX_DELIVERIES` | `5` | 超过此投递次数后进入死信 |
+| `INBOX_DEAD_LETTER_MAX_LEN` | `5000` | 死信 Stream 保留上限 |
+| `INBOX_SHUTDOWN_GRACE_SEC` | `20` | 停机等待已领取回复完成的宽限；超时后立即交接 Pending |
+
+### 消息死信（仅超管）
+
+| Method | Path | 说明 |
+|--------|------|------|
+| GET | `/api/v1/admin/inbox/dead-letters?limit=&cursor=` | 最新优先分页查看；响应不会暴露 context token 或媒体密文 |
+| POST | `/api/v1/admin/inbox/dead-letters/replay` | `{ids[]}`，最多 100 条；原子移回主 Stream 并分配新会话序号 |
+| POST | `/api/v1/admin/inbox/dead-letters/delete` | `{ids[]}` 删除选中；无 ids 时必须 `{confirm:"PURGE_ALL"}` |
+
+所有重放和删除操作都会写审计日志。后台「系统 → 消息死信」提供同样操作。
 
 ### 管理后台广播（纯文本推送）
 
@@ -202,7 +223,10 @@ Auth: **Cookie 会话**（OAuth 登录后 `wa_session`），`credentials: includ
 | `pollable` | 应被轮询的 bot（active + token + 未 pause） |
 | `nodesOnline` / `nodesTotal` | 在线 / 注册部署节点数 |
 | `atCapacity` | 任一点触顶或舰队已满 |
-| `inboxDepth` 等 | **当前应答节点本机** inbox/任务计数（非全舰队加总） |
+| `inboxDepth` | 共享 Redis Stream 中未完成消息数（未领取 + 处理中） |
+| `inboxClaimedLocal` | 当前应答节点已领取/处理中的近似数量 |
+| `inboxDeadLetterDepth` | 共享死信 Stream 当前保留数 |
+| `jobsProcessed` / `jobsFailed` 等 | 当前应答节点本机任务计数（非全舰队加总） |
 
 ### 超管（super admin）
 
@@ -270,11 +294,14 @@ Redis 心跳注册的**部署进程**（多机时每台一条），**不包含**
 | GET | `/api/v1/admin/releases` | 最近版本列表 |
 | POST | `/api/v1/admin/releases` | `mode=blob\|publish\|pack` 上传/注册 |
 | POST | `/api/v1/admin/releases/current` | `{ version }` 切换通道版本 |
+| GET | `/api/v1/admin/releases/rollouts/current` | 当前灰度批次、健康观察和回滚进度 |
+| GET | `/api/v1/admin/releases/rollouts` | 最近灰度发布历史 |
+| POST | `/api/v1/admin/releases/rollouts` | 启动金丝雀 → 分批发布，默认失败自动回滚 |
+| POST | `/api/v1/admin/releases/rollouts/:id/abort` | 停止扩散并回滚已更新节点 |
 | POST | `/api/v1/admin/nodes/:workerId/update` | 对该节点下发更新 job |
 | POST | `/api/v1/admin/nodes/update-outdated` | 批量更新落后在线节点 |
 | GET | `/api/v1/admin/nodes/:workerId/update-status` | 单节点进度 |
 
-CLI 打包：`pnpm release:pack` / `pnpm docker:build`（见 `docs/docker.md`）。  
-发布通道：`/admin` → 部署节点 → **上传通道包**（`files.json`，浏览器超管会话）→ 节点「更新」。
+生产包应使用 Ed25519 离线签名，API 上传和节点应用各验一次；后台默认从“全量更新”改为金丝雀灰度发布。完整密钥、回滚和故障处理见 [`docs/ota-rollout.md`](./ota-rollout.md)。
 
 另有公开探活：`GET /health`（进程）、`GET /health/ready`（含 Redis，供 LB）。

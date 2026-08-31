@@ -8,6 +8,7 @@ import {
 import { probeToolsHealth } from "@wechat-ai/llm";
 import { loadConfig } from "./config.js";
 import { isPlaceholderRedisUrl, loadLinuxDoConfig } from "./oauth-linuxdo.js";
+import { RuntimeConfigManager } from "./runtime-config.js";
 
 function ok(msg: string): void {
   console.log(`  ✓ ${msg}`);
@@ -40,6 +41,33 @@ async function main(): Promise<void> {
   if (/upstash\.io/i.test(cfg.redisUrl) && cfg.redisUrl.startsWith("redis://")) {
     warn("Upstash 建议使用 rediss://（TLS），当前是 redis://");
   }
+
+  console.log("\nRedis");
+  const db = openDatabase(cfg.redisUrl);
+  try {
+    await db.ping();
+    ok("PONG");
+  } catch (err) {
+    fail(`连接失败: ${(err as Error).message}`);
+    process.exit(1);
+  }
+
+  // The admin panel may own the effective platform LLM/domain values. Apply
+  // the same Redis overrides as the server before diagnosing configuration,
+  // otherwise a healthy panel-only setup is falsely reported as missing.
+  const settings = new RuntimeConfigManager(
+    db,
+    cfg,
+    () => {},
+    (msg) => warn(msg),
+  );
+  await settings.init();
+  const settingsView = settings.view();
+  if (settingsView.overriddenCount) {
+    ok(`runtime overrides=${settingsView.overriddenCount}`);
+  }
+
+  console.log("\nEffective configuration");
   if (!cfg.llmApiKey) {
     fail("LLM_API_KEY missing (platform / admin LLM)");
     exitCode = 1;
@@ -83,16 +111,6 @@ async function main(): Promise<void> {
     warn("LINUXDO_ADMIN_IDS 为空 — 无人自动成为管理员");
   } else {
     ok(`admin ids: ${[...cfg.adminIds].join(",")}`);
-  }
-
-  console.log("\nRedis");
-  const db = openDatabase(cfg.redisUrl);
-  try {
-    await db.ping();
-    ok("PONG");
-  } catch (err) {
-    fail(`连接失败: ${(err as Error).message}`);
-    process.exit(1);
   }
   await seedPersonas(db);
   const snap = await doctorSnapshot(db);

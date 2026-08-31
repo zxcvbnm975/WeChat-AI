@@ -20,6 +20,12 @@ export const K = {
   runtimeSettings: "wa:settings:runtime",
   /** Short lock serializing the read-modify-write of runtimeSettings */
   runtimeSettingsLock: "wa:settings:runtime:lock",
+  /** Newest-first bounded history; rows contain encrypted snapshots. */
+  runtimeSettingsHistory: "wa:settings:runtime:history",
+  /** ZSET heartbeat registry of API processes reporting config convergence. */
+  runtimeSettingsNodes: "wa:settings:runtime:nodes",
+  /** TTL heartbeat for one API process (independent of WORKER_ENABLED). */
+  runtimeSettingsNode: (id: string) => `wa:settings:runtime:node:${id}`,
 
   bot: (id: string) => `wa:bot:${id}`,
   /** Sensitive iLink bot_token — never expose via list/admin JSON without care */
@@ -83,6 +89,7 @@ export const K = {
    * - inbox: inbound message jobs for reply consumers
    */
   botsPollable: "wa:bots:pollable",
+  /** JSON {workerId, token}; token fences old process instances. */
   botLease: (botId: string) => `wa:bot:${botId}:lease`,
   botPaused: (botId: string) => `wa:bot:${botId}:paused`,
   workersReg: "wa:workers:reg",
@@ -108,8 +115,20 @@ export const K = {
    * an admin may be editing at the same moment.
    */
   workerWeightsSeen: "wa:workers:weights:seen",
-  /** LIST of JSON InboundJob — RPUSH / BLPOP */
+  /** Legacy LIST of JSON InboundJob — drained into inboxStream on upgrade. */
   inbox: "wa:inbox",
+  /** Durable inbound jobs; consumer-group ACK happens only after reply handling. */
+  inboxStream: "wa:inbox:stream",
+  /** Delivery attempt counter keyed by Redis Stream entry id. */
+  inboxAttempts: "wa:inbox:attempts",
+  /** Last processing error keyed by Redis Stream entry id. */
+  inboxErrors: "wa:inbox:errors",
+  /** HASH bot+peer → last sequence assigned at durable enqueue. */
+  inboxPeerIssued: "wa:inbox:peer:issued",
+  /** HASH bot+peer → last sequence ACKed/dead-lettered. */
+  inboxPeerCompleted: "wa:inbox:peer:completed",
+  /** Redis Stream of poison jobs removed after the retry budget is exhausted. */
+  inboxDeadLetter: "wa:inbox:dead",
   /**
    * Idempotency gate for one inbound WeChat message (SET NX EX).
    * iLink delivers no stable msg_id, so the worker synthesizes a key from
@@ -207,6 +226,14 @@ export const K = {
   /** Per-worker update progress/status (NodeUpdateStatus JSON, TTL) */
   workerUpdateStatus: (workerId: string) =>
     `wa:worker:${workerId}:update:status`,
+  /** Active gray OTA rollout id; terminal rollouts clear this pointer. */
+  otaRolloutActive: "wa:ota:rollout:active",
+  /** Durable rollout state (batches, per-node progress and rollback). */
+  otaRollout: (id: string) => `wa:ota:rollout:${id}`,
+  /** Newest-first rollout history. */
+  otaRolloutHistory: "wa:ota:rollouts",
+  /** Multi-API-node coordinator lock. */
+  otaRolloutLock: "wa:ota:rollout:lock",
 
   // ── Admin live activity stream (fleet fan-in) ──────────
   /** Pub/Sub channel for important stream events (not redis.cmd samples) */

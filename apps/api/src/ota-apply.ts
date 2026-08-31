@@ -8,6 +8,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import {
   clearWorkerUpdateJob,
+  assertReleaseSignature,
   diffReleaseFiles,
   getBlob,
   getReleaseMeta,
@@ -21,6 +22,11 @@ import {
   type ReleaseFileEntry,
   type ReleaseMeta,
 } from "@wechat-ai/db";
+import {
+  markOtaRollbackReady,
+  prepareOtaRollback,
+  restorePendingOtaRollback,
+} from "./ota-rollback.js";
 
 export interface OtaApplyOptions {
   db: Db;
@@ -29,6 +35,8 @@ export interface OtaApplyOptions {
   appVersion: string;
   stagingDir: string;
   allowInstall: boolean;
+  signingPublicKey?: string;
+  requireSignature?: boolean;
   log?: (msg: string, extra?: unknown) => void;
   /** Called after files applied, before process exit */
   beforeRestart?: () => void | Promise<void>;
@@ -194,6 +202,8 @@ export async function applyOtaJob(
   const log = opts.log;
   const workerId = opts.workerId;
   const now = () => new Date().toISOString();
+  let rollbackPrepared = false;
+  let installAttempted = false;
 
   const patchStatus = async (
     phase: NodeUpdateStatus["phase"],
@@ -231,6 +241,12 @@ export async function applyOtaJob(
     if (!release) {
       throw new Error("release_not_found");
     }
+    // Verify again at the node boundary. A compromised Redis/admin path cannot
+    // turn a valid upload-time check into unsigned code execution.
+    assertReleaseSignature(release, {
+      publicKeyPem: opts.signingPublicKey,
+      required: opts.requireSignature,
+    });
 
     await patchStatus("downloading", {
       startedAt: now(),
@@ -297,9 +313,6 @@ export async function applyOtaJob(
     fs.mkdirSync(staging, { recursive: true });
 
     const root = path.resolve(opts.repoRoot);
-    const backupRoot = path.join(root, ".wa-backup", job.version);
-    fs.rmSync(backupRoot, { recursive: true, force: true });
-
     let applied = 0;
     for (const f of needed) {
       const n = normalizeOtaPath(f.path);
@@ -326,20 +339,23 @@ export async function applyOtaJob(
       }
     }
 
-    // Atomic swap: backup then replace
+    // Capture every old file before the first replacement. The marker starts
+    // unready, so the immutable launcher restores it if power/process loss
+    // interrupts this loop or dependency installation.
+    prepareOtaRollback({
+      repoRoot: root,
+      targetVersion: job.version,
+      previousVersion: opts.appVersion,
+      files: needed.map((f) => f.path),
+    });
+    rollbackPrepared = true;
+
+    // Atomic per-file replacement; the rollback marker makes the full set
+    // transactional across a crash even though filesystems lack tree swaps.
     for (const f of needed) {
       const n = f.path;
       const dest = path.join(root, ...n.split("/"));
       const stageAbs = path.join(staging, ...n.split("/"));
-      if (fs.existsSync(dest) && fs.statSync(dest).isFile()) {
-        const bak = path.join(backupRoot, ...n.split("/"));
-        fs.mkdirSync(path.dirname(bak), { recursive: true });
-        try {
-          fs.copyFileSync(dest, bak);
-        } catch {
-          /* best effort backup */
-        }
-      }
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.copyFileSync(stageAbs, dest);
     }
@@ -353,7 +369,7 @@ export async function applyOtaJob(
     // Full-tree files not in local but in release that weren't "needed" are same hash — OK.
     // Files only local extra: leave in place (no delete of unknown files for safety).
 
-    if (release.requiresInstall || needsInstallFromNeeded(needed, release)) {
+    if (needsInstallFromNeeded(needed, release)) {
       if (!opts.allowInstall) {
         throw new Error("install_required_but_ota_allow_install_false");
       }
@@ -369,8 +385,11 @@ export async function applyOtaJob(
         },
       });
       log?.(`[ota] running pnpm install --frozen-lockfile`);
+      installAttempted = true;
       await runPnpmInstall(root, log);
     }
+
+    markOtaRollbackReady(root);
 
     await patchStatus("restarting", {
       startedAt: now(),
@@ -399,6 +418,32 @@ export async function applyOtaJob(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     log?.(`[ota] failed: ${message}`);
+    if (rollbackPrepared) {
+      try {
+        if (restorePendingOtaRollback(opts.repoRoot)) {
+          log?.(`[ota] restored local files after failed apply`);
+          if (installAttempted) {
+            try {
+              await runPnpmInstall(path.resolve(opts.repoRoot), log);
+            } catch (restoreInstallErr) {
+              log?.(
+                `[ota] dependency restore failed: ${
+                  restoreInstallErr instanceof Error
+                    ? restoreInstallErr.message
+                    : String(restoreInstallErr)
+                }`,
+              );
+            }
+          }
+        }
+      } catch (restoreErr) {
+        log?.(
+          `[ota] rollback failed: ${
+            restoreErr instanceof Error ? restoreErr.message : String(restoreErr)
+          }`,
+        );
+      }
+    }
     try {
       await setWorkerUpdateStatus(opts.db, {
         workerId,

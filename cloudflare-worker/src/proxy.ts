@@ -18,6 +18,9 @@ const HOP_BY_HOP = new Set([
   "x-forwarded-for",
   "x-forwarded-proto",
   "x-real-ip",
+  // Never relay a client-supplied origin credential. The trusted value below
+  // overwrites it only when the Worker secret is configured.
+  "x-wechat-ai-proxy-secret",
 ]);
 
 /** Response headers from origin that must not reach clients */

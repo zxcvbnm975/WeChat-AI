@@ -44,6 +44,8 @@ HTML 带 `ETag` + `Cache-Tag: html-shell`；公开表情带 `Cache-Tag: sticker-
    - `COOKIE_SECURE=true`  
    - `LINUXDO_REDIRECT_URI=https://你的域名/api/v1/auth/callback`  
    - 可选 `CORS_ORIGINS=https://你的域名`（默认已含 PUBLIC_BASE_URL origin）
+   - `ORIGIN_PROXY_SECRET=随机长串`，并在 Worker 用 `wrangler secret put ORIGIN_PROXY_SECRET`
+     设置同值，防止直连源站伪造客户端 IP 绕过限流
 
 ---
 

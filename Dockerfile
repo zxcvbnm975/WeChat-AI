@@ -35,6 +35,7 @@ WORKDIR /app
 # Install deps first (better layer cache)
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY apps/api/package.json ./apps/api/
+COPY cloudflare-worker/package.json ./cloudflare-worker/
 COPY packages/core/package.json ./packages/core/
 COPY packages/db/package.json ./packages/db/
 COPY packages/ilink/package.json ./packages/ilink/
@@ -65,11 +66,11 @@ ENV UV_THREADPOOL_SIZE=16
 HEALTHCHECK --interval=30s --timeout=8s --start-period=50s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.WECHAT_AI_PORT||8787)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
-# Run node as PID 1 so SIGTERM reaches the process and the graceful shutdown
-# in index.ts actually runs (releasing bot leases). `sh -c` swallowed it, so
-# every deploy left up to LEASE_TTL_SEC of bots that no node was polling.
+# The immutable launcher is PID 1. It forwards SIGTERM to index.ts so graceful
+# lease release still runs, and restores the pre-OTA backup if a new boot never
+# confirms health. It is excluded from OTA packs and changes only with images.
 # The separate seed step is gone — index.ts already calls seedPersonas().
 # WORKDIR is apps/api because tsx is linked under apps/api/node_modules;
 # resolveRepoRoot() still walks up to /app for .env and OTA paths.
 WORKDIR /app/apps/api
-CMD ["node", "--import", "tsx", "src/index.ts"]
+CMD ["node", "/app/scripts/ota-launcher.mjs"]

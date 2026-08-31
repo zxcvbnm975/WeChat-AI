@@ -18,7 +18,7 @@
                           └── /v1/web-search ──► DDG / SearXNG / …
 ```
 
-## 主站环境变量
+## 主站默认值与后台覆盖
 
 ```env
 # 平台（管理员）
@@ -30,8 +30,15 @@ LLM_MODEL=gpt-4o-mini
 TOOLS_BASE_URL=http://127.0.0.1:7860   # 或 https://xxx.hf.space
 TOOLS_API_KEY=shared-secret
 WEB_SEARCH_ENABLED=true
-LLM_PROVIDER_SECRET=...                # 加密用户保存的 API Key
+LLM_PROVIDER_SECRET=...                # 加密用户 API Key 和后台运行时密钥
 ```
+
+平台三项 `LLM_*` 可以由超管在 `/admin` → **设置** → **平台与站点** 覆盖，
+覆盖存入 Redis；保存后必须重启每个 API 进程。后台只会掩码显示 API Key，
+Redis 中的非空密钥覆盖为 AES-256-GCM 密文，但 Redis 与备份仍需用 TLS、ACL 和访问限制保护。
+平台/视觉端点默认必须是 HTTPS 公网地址，并禁止重定向。私有端点只能由运维通过
+`LLM_ALLOW_PRIVATE_NETWORK=true` 放行；若还是 HTTP，另需
+`LLM_ALLOW_INSECURE_HTTP=true`。两项都是环境变量专属，后台不能降低保护。
 
 ## 打包 tools 镜像
 
@@ -56,4 +63,5 @@ docker compose --profile tools up -d --build
 pnpm diag
 ```
 
-会检查平台 `LLM_API_KEY`，以及（若配置了）`TOOLS_BASE_URL/health`。
+会读取 Redis 运行时覆盖后检查平台 `LLM_API_KEY`，以及（若配置了）
+`TOOLS_BASE_URL/health`。

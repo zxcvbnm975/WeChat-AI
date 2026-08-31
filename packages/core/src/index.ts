@@ -95,6 +95,13 @@ export {
   type ChatflowEngineOptions,
 } from "./chatflow/engine.js";
 export {
+  blockedHostReason,
+  blockedResolvedReason,
+  normalizeHost,
+  ipReason,
+  type HostResolver,
+} from "./chatflow/http-guard.js";
+export {
   createDefaultChatflowGraph,
 } from "./chatflow/default-graph.js";
 export {
